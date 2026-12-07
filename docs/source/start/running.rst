@@ -6,17 +6,17 @@ Run the distributed data center simulator directly from the source checkout:
 .. code-block:: bash
 
    python -m pip install -r requirements-simulation.txt
-   python main.py --config configs/baselines/distributed_hre.yaml
+   python main.py --config configs/baselines/distributed_best_fit.yaml
 
-Each YAML in ``configs/baselines`` is a standalone baseline. Available choices
-include centralized/distributed FFD and HRE-inspired placement, Random, Best-Fit,
-cross-DC chains, and fat-tree fabrics. All presets use the same workload and
-64-server compute budget. HRE is an adaptation, not an exact paper reproduction.
+Each YAML in ``configs/baselines`` is a standalone configuration. The distributed
+baselines include Random, FFD and Best-Fit. A Best-Fit preset also allows a chain
+to span data centers. All standalone presets use the same workload and 64-server
+compute budget.
 
 .. code-block:: bash
 
    python main.py --config configs/baselines/distributed_best_fit.yaml
-   python main.py --config configs/baselines/distributed_hre.yaml --validate-only
+   python main.py --config configs/baselines/distributed_best_fit.yaml --validate-only
    python -m pip install -r requirements-hybrid.txt
    python -m unittest discover -s tests/distributed -v
 

@@ -20,3 +20,9 @@ class Budget:
     def check(self):
         if self.expired:
             raise TimeoutError('Decision budget exhausted')
+
+    def fraction(self, share):
+        """Give a sampler a fraction of the time left on this same clock."""
+        child = Budget(0, self.clock)
+        child.deadline = min(self.deadline, child.started + share * max(0.0, self.deadline - child.started))
+        return child

@@ -41,7 +41,7 @@ workload:
   processing_delay_ms: 0.25  # fixed per VNF
   return_to_ingress: false
 solver:
-  name: hre
+  name: best_fit
   scope: cross_dc
   allow_colocation: false  # distinct hosts within a request; hosts can serve multiple SFCs
   k_paths: 4

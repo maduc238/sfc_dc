@@ -50,7 +50,7 @@ def exact_sample(qubo, settings, seed, budget):
 def sa_sample(qubo, settings, seed, budget):
     rng = random.Random(seed)
     n = len(qubo.variables)
-    scale = max([1.0] + [abs(v) for v in qubo.linear.values()] + [abs(v) for v in qubo.quadratic.values()])
+    scale = coefficient_scale(qubo)
     neighbors = [[] for _ in range(n)]
     for (i, j), coefficient in qubo.quadratic.items():
         neighbors[i].append((j, coefficient))
@@ -142,7 +142,12 @@ def local_search_sample(qubo, settings, seed, budget):
                           'optimality_scope': 'coordinate_and_pair_swap_neighborhood_only'})
 
 
-def qaoa_statevector(energies, gammas, betas, budget=None):
+def coefficient_scale(qubo):
+    return max(qubo.normalization_floor, max((abs(v) for v in qubo.linear.values()), default=0.0),
+               max((abs(v) for v in qubo.quadratic.values()), default=0.0))
+
+
+def qaoa_statevector(energies, gammas, betas, budget=None, *, conflict_pairs=None):
     """Apply exp(-i gamma H_QUBO), exp(-i beta sum X) to |+>^n.
 
     State index bit i corresponds to placement variable i. Ideal statevector;
@@ -153,11 +158,23 @@ def qaoa_statevector(energies, gammas, betas, budget=None):
     n = (len(energies) - 1).bit_length()
     if len(energies) != 1 << n or len(gammas) != len(betas):
         raise ValueError('Invalid QAOA state dimension or parameter layers')
-    state = np.full(1 << n, 1 / math.sqrt(1 << n), dtype=np.complex128)
-    for gamma, beta in zip(gammas, betas):
+    if conflict_pairs is None:
+        state = np.full(1 << n, 1 / math.sqrt(1 << n), dtype=np.complex128)
+    else:
+        state = np.zeros(1 << n, dtype=np.complex128)
+        state[0] = 1.0
+    for layer, (gamma, beta) in enumerate(zip(gammas, betas)):
         if budget is not None:
             budget.check()
         state *= np.exp(-1j * gamma * energies)
+        if conflict_pairs is not None:
+            # Rotate one bit only when its conflicting options are all zero.
+            pairs = conflict_pairs if layer % 2 == 0 else reversed(conflict_pairs)
+            for lower, upper in pairs:
+                low, high = state[lower], state[upper]
+                state[lower] = math.cos(beta) * low - 1j * math.sin(beta) * high
+                state[upper] = math.cos(beta) * high - 1j * math.sin(beta) * low
+            continue
         for bit in range(n):
             blocks = state.reshape(-1, 2, 1 << bit)
             low, high = blocks[:, 0, :].copy(), blocks[:, 1, :].copy()
@@ -166,26 +183,48 @@ def qaoa_statevector(energies, gammas, betas, budget=None):
     return state
 
 
-def qaoa_sample(qubo, settings, seed, budget):
+def qaoa_sample(qubo, settings, seed, budget, *, preserve_conflicts=False):
     n = len(qubo.variables)
     if n > settings['max_variables']:
         return BackendResult('qaoa_sim', 'quantum_simulation', 'size_limit')
+    if budget.expired:
+        return BackendResult('qaoa_sim', 'quantum_simulation', 'budget_exhausted')
     try:
         import numpy as np
     except ImportError:
         return BackendResult('qaoa_sim', 'quantum_simulation', 'unavailable', metadata={'dependency': 'numpy'})
     rng = np.random.default_rng(seed)
-    states = np.arange(1 << n, dtype=np.uint64)
-    energies = np.full(1 << n, qubo.offset)
-    for i, value in qubo.linear.items():
-        energies += value * ((states >> i) & 1)
-    for (i, j), value in qubo.quadratic.items():
-        energies += value * ((states >> i) & 1) * ((states >> j) & 1)
-    scale = max(1.0, max(abs(v) for v in qubo.linear.values()),
-                max((abs(v) for v in qubo.quadratic.values()), default=0.0))
+    try:
+        states = np.arange(1 << n, dtype=np.uint64)
+        pairs = None
+        if preserve_conflicts:
+            # In packing QUBOs every coupling forbids both options being selected.
+            masks = [1 << i for i in range(n)]
+            for i, j in qubo.quadratic:
+                masks[i] |= 1 << j
+                masks[j] |= 1 << i
+            pairs = []
+            for i, mask in enumerate(masks):
+                budget.check()
+                lower = states[(states & mask) == 0]
+                pairs.append((lower, lower | (1 << i)))
+        energies = np.full(1 << n, qubo.offset)
+        for i, value in qubo.linear.items():
+            budget.check()
+            energies += value * ((states >> i) & 1)
+        # The conflict-preserving mixer cannot reach any state that pays a
+        # pair penalty, so only the unconstrained mixer needs the ZZ phases.
+        if pairs is None:
+            for (i, j), value in qubo.quadratic.items():
+                budget.check()
+                energies += value * ((states >> i) & 1) * ((states >> j) & 1)
+    except TimeoutError:
+        return BackendResult('qaoa_sim', 'quantum_simulation', 'budget_exhausted')
+    scale = coefficient_scale(qubo) if pairs is None else max(
+        qubo.normalization_floor, max((abs(v) for v in qubo.linear.values()), default=0.0))
     normalized = (energies - qubo.offset) / scale
     layers = settings['layers']
-    best_params = np.r_[np.full(layers, 0.5), np.full(layers, 0.25)]
+    best_params = np.r_[np.full(layers, 0.5), np.full(layers, 0.25 if pairs is None else 0.7)]
     best_value = float('inf')
     best_state = None
     evaluated = 0
@@ -197,7 +236,7 @@ def qaoa_sample(qubo, settings, seed, budget):
         if iteration:
             params += rng.normal(0, 0.7 / math.sqrt(iteration), 2 * layers)
         try:
-            state = qaoa_statevector(normalized, params[:layers], params[layers:], budget)
+            state = qaoa_statevector(normalized, params[:layers], params[layers:], budget, conflict_pairs=pairs)
         except TimeoutError:
             break
         value = float(np.dot(np.abs(state) ** 2, normalized))
@@ -206,20 +245,24 @@ def qaoa_sample(qubo, settings, seed, budget):
             best_value, best_state, best_params = value, state, params
     metadata = {'logical_qubits': n, 'layers': layers, 'optimizer_evaluations': evaluated,
                 'shots': settings['shots'] if best_state is not None else 0,
-                'logical_zz_terms': len(qubo.quadratic), 'physical_qubits': None,
+                'logical_zz_terms': len(qubo.quadratic) if pairs is None else 0, 'physical_qubits': None,
                 'transpiled_depth': None, 'coefficient_scale': scale,
                 'expectation_mode': 'exact_statevector',
+                'mixer': 'x' if pairs is None else 'conflict_preserving',
                 'readout_flip_probability': settings['readout_flip_probability']}
     if best_state is None:
         return BackendResult('qaoa_sim', 'quantum_simulation', 'budget_exhausted', metadata=metadata)
     probabilities = np.abs(best_state) ** 2
     probabilities /= probabilities.sum()
     outcomes = rng.choice(1 << n, settings['shots'], p=probabilities)
-    found = Counter()
-    for outcome in outcomes:
-        bits = tuple(int((int(outcome) >> i) & 1) ^ int(rng.random() < settings['readout_flip_probability'])
-                     for i in range(n))
-        found[bits] += 1
+    flip = settings['readout_flip_probability']
+    if flip:
+        found = Counter(tuple(((int(outcome) >> i) & 1) ^ int(rng.random() < flip) for i in range(n))
+                        for outcome in outcomes)
+    else:
+        # Ideal readout only needs to decode distinct outcomes.
+        found = {tuple((outcome >> i) & 1 for i in range(n)): count
+                 for outcome, count in Counter(map(int, outcomes)).items()}
     samples = sorted((Sample(bits, qubo.energy(bits), count) for bits, count in found.items()),
                      key=lambda sample: (sample.energy, sample.bits))
     return BackendResult('qaoa_sim', 'quantum_simulation',
@@ -291,7 +334,9 @@ class BackendPool:
         elif name == 'local_search':
             result = local_search_sample(qubo, self.settings['local_search'], seed, budget)
         elif name == 'qaoa_sim':
-            result = qaoa_sample(qubo, self.settings['qaoa'], seed, budget)
+            qaoa = self.settings['qaoa']
+            share = qaoa['sampling_budget_fraction']
+            result = qaoa_sample(qubo, qaoa, seed, budget.fraction(share) if share < 1 else budget)
         else:
             raise ValueError(f'Unknown hybrid backend: {name}')
         result.metadata.update(wall_time_ms=(time.perf_counter() - started) * 1000, seed=seed)

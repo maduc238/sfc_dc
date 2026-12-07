@@ -17,9 +17,7 @@ class EmbeddingValidator:
         self.capture_feedback = False
         self.last_feedback = {}
 
-    def _path(self, substrate, trial, source, target, demand):
-        if source == target:
-            return [source]
+    def _routing_view(self, substrate, trial, demand, endpoints=None):
         graph = substrate.graph
 
         def allowed_edge(u, v):
@@ -28,11 +26,16 @@ class EmbeddingValidator:
             return capacity is None or (substrate.bandwidth[edge] + trial.bandwidth.get(edge, 0)
                                         + demand <= capacity + EPSILON)
 
-        residual = nx.subgraph_view(
-            graph,
-            filter_node=lambda n: graph.nodes[n]['kind'] != 'server' or n in (source, target),
-            filter_edge=allowed_edge,
-        )
+        if endpoints is None:
+            return nx.subgraph_view(graph, filter_edge=allowed_edge)
+        return nx.subgraph_view(graph, filter_edge=allowed_edge,
+                                filter_node=lambda n: graph.nodes[n]['kind'] != 'server' or n in endpoints)
+
+    def _path(self, substrate, trial, source, target, demand):
+        if source == target:
+            return [source]
+        graph = substrate.graph
+        residual = self._routing_view(substrate, trial, demand, (source, target))
         energy_aware = self.settings['name'] in ('hre', *HYBRID_SOLVERS)
         try:
             paths = []
@@ -64,7 +67,7 @@ class EmbeddingValidator:
             return (len(path), increment, delay, tuple(path))
         return min(paths, key=cost)
 
-    def _route(self, substrate, request, trial):
+    def _route(self, substrate, request, trial, retained_paths=None):
         if self.capture_feedback:
             self.last_feedback = {'snapshot_version': substrate.version, 'segments': []}
         endpoints = [request.ingress] + [trial.placement[i] for i in range(len(request.vnfs))]
@@ -72,18 +75,23 @@ class EmbeddingValidator:
             endpoints.append(request.ingress)
         segments = list(enumerate(pairwise(endpoints)))
         segments.sort(key=lambda segment: (-request.bandwidths[segment[0]], segment[0]))
+        if retained_paths:
+            for index, path in retained_paths.items():
+                trial.reserve_path(index, path, request.bandwidths[index])
         trial.latency_ms = len(request.vnfs) * request.processing_delay_ms
         for index, (source, target) in segments:
             if self.budget is not None:
                 self.budget.check()
             demand = request.bandwidths[index]
-            path = self._path(substrate, trial, source, target, demand)
+            path = trial.paths.get(index)
             if path is None:
-                if self.capture_feedback:
-                    self.last_feedback.update(reason='bandwidth', segment=index, source=source,
-                                              target=target, demand_mbps=demand)
-                return 'bandwidth'
-            trial.reserve_path(index, path, demand)
+                path = self._path(substrate, trial, source, target, demand)
+                if path is None:
+                    if self.capture_feedback:
+                        self.last_feedback.update(reason='bandwidth', segment=index, source=source,
+                                                  target=target, demand_mbps=demand)
+                    return 'bandwidth'
+                trial.reserve_path(index, path, demand)
             delay = sum(substrate.graph.edges[u, v]['latency_ms'] for u, v in pairwise(path))
             trial.latency_ms += delay
             if self.capture_feedback:
@@ -114,7 +122,7 @@ class EmbeddingValidator:
         finally:
             self.last_feedback['wall_time_ms'] = (time.perf_counter() - started) * 1000
 
-    def _evaluate(self, substrate, request, placement):
+    def _evaluate(self, substrate, request, placement, retained_paths=None):
         if set(placement) != set(range(len(request.vnfs))):
             return None, 'compute'
         if not self.settings['allow_colocation'] and len(set(placement.values())) != len(placement):
@@ -128,8 +136,13 @@ class EmbeddingValidator:
             substrate.graph.nodes[h]['dc'] for h in placement.values()
         }) > 1:
             return None, 'compute'
-        reason = self._route(substrate, request, trial)
+        reason = self._route(substrate, request, trial, retained_paths)
         return (None, reason) if reason else (trial, None)
+
+    def evaluate_move(self, substrate, request, placement, old, index):
+        """Reroute a moved VNF's incident flows after holding the unaffected paths."""
+        retained = {i: path for i, path in old.paths.items() if i not in (index, index + 1)}
+        return self._evaluate(substrate, request, placement, retained)
 
     def is_currently_feasible(self, substrate, request, allocation):
         """Audit an existing proposal without changing its paths or live resources.

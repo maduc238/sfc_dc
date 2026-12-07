@@ -34,8 +34,11 @@ def pyramid_orders(request):
 class HeuristicSolver(EmbeddingValidator):
     def __init__(self, config):
         super().__init__(config)
+        self.power_aware = (self.settings['name'] == 'best_fit'
+                            and config.get('hybrid', {}).get('fragmentation', {}).get('enabled', False))
         # Never let tie-breaking consume the workload RNG stream.
         self.rng = random.Random(config['experiment']['seed'] + 1_000_003)
+        self.saw_bandwidth_failure = False
 
     def _groups(self, substrate, request):
         graph = substrate.graph
@@ -77,6 +80,8 @@ class HeuristicSolver(EmbeddingValidator):
         elif name == 'hre':
             candidates.sort(key=lambda h: substrate.cpu[h] <= EPSILON)
         for index in order:
+            if self.power_aware and self.budget is not None:
+                self.budget.check()
             vnf = request.vnfs[index]
             feasible = [h for h in candidates if (
                 self.settings['allow_colocation'] or h not in trial.cpu
@@ -86,9 +91,17 @@ class HeuristicSolver(EmbeddingValidator):
             if name == 'best_fit':
                 def remaining(host):
                     attrs = substrate.graph.nodes[host]
-                    return ((attrs['cpu'] - substrate.cpu[host] - trial.cpu.get(host, 0) - vnf.cpu)
-                            / attrs['cpu'] + (attrs['memory_gb'] - substrate.memory[host]
-                            - trial.memory.get(host, 0) - vnf.memory_gb) / attrs['memory_gb'])
+                    slack = ((attrs['cpu'] - substrate.cpu[host] - trial.cpu.get(host, 0) - vnf.cpu)
+                             / attrs['cpu'] + (attrs['memory_gb'] - substrate.memory[host]
+                             - trial.memory.get(host, 0) - vnf.memory_gb) / attrs['memory_gb'])
+                    if not self.power_aware:
+                        return slack
+                    graph = substrate.graph
+                    rack = attrs['rack']
+                    crossing = sum(request.bandwidths[max(index, other)] for other in (index - 1, index + 1)
+                                   if other in trial.placement and graph.nodes[trial.placement[other]]['rack'] != rack)
+                    sleeping = substrate.cpu[host] <= EPSILON and substrate.memory[host] <= EPSILON
+                    return sleeping, crossing, slack, host
                 feasible.sort(key=remaining)
             trial.reserve_server(index, feasible[0], vnf)
         return trial
@@ -96,6 +109,7 @@ class HeuristicSolver(EmbeddingValidator):
     def solve(self, substrate, request, budget=None):
         """Return a feasible transaction or the deepest constraint reached by any candidate."""
         self.budget = budget
+        self.saw_bandwidth_failure = False
         name = self.settings['name']
         if name == 'hre':
             orders = pyramid_orders(request)
@@ -109,8 +123,10 @@ class HeuristicSolver(EmbeddingValidator):
         for order in orders:
             if budget is not None:
                 budget.check()
-            placements = [trial for hosts in groups
-                          if (trial := self._place(substrate, request, order, hosts)) is not None]
+            placements = (trial for hosts in groups if (trial := self._place(
+                substrate, request, order, hosts)) is not None)
+            if not self.power_aware:
+                placements = list(placements)
             if name == 'hre':
                 # Stable ties retain proximity/group order.
                 placements.sort(key=lambda trial: sum(substrate.cpu[h] <= EPSILON for h in trial.cpu))
@@ -120,5 +136,7 @@ class HeuristicSolver(EmbeddingValidator):
                 reason = self._route(substrate, request, trial)
                 if reason is None:
                     return trial, None
+                if reason == 'bandwidth':
+                    self.saw_bandwidth_failure = True
                 reasons.add(reason)
         return None, 'latency' if 'latency' in reasons else 'bandwidth' if 'bandwidth' in reasons else 'compute'

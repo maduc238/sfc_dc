@@ -5,25 +5,29 @@ estimates use explicit priors and completed observations from this simulation.
 They are scheduling heuristics, not optimality or quantum-advantage claims.
 """
 
-from collections import defaultdict
+from collections import defaultdict, deque
 import time
 
 from virne.distributed.hybrid.budget import Budget
 from virne.distributed.hybrid.candidates import features, neighborhoods
 from virne.distributed.hybrid.qubo import build_qubo, true_objective
 from virne.distributed.hybrid.solver import HybridSolver, _phase
-from virne.distributed.model import EPSILON
+from virne.distributed.model import EPSILON, demand_factors
 
 
 class OpportunityProfiles:
     """CPU/RAM compatibility loss, separable because same-chain co-location is off."""
 
     def __init__(self, config):
-        self.bounds = [config['workload'][key] for key in ('cpu', 'memory_gb')]
+        work = config['workload']
+        light, heavy = demand_factors(work)
+        self.bounds = [(work[key][0] * light, work[key][1] * heavy) for key in ('cpu', 'memory_gb')]
         self.bins = config['hybrid']['guided']['profile_bins']
         # Uniform pseudo-counts over configured demand ranges; observed requests
         # subsequently update them. These are not samples of future requests.
         self.counts = [1.0] * self.bins ** 2
+        history_size = config['hybrid']['guided']['profile_history_requests']
+        self.recent = deque(maxlen=history_size) if history_size else None
         self.groups = [(self._center(0, i), self._center(1, j))
                        for i in range(self.bins) for j in range(self.bins)]
 
@@ -32,16 +36,37 @@ class OpportunityProfiles:
         return low + (high - low) * (index + 0.5) / self.bins
 
     def observe(self, request):
+        observed = []
         for vnf in request.vnfs:
             indices = []
             for value, (low, high) in zip((vnf.cpu, vnf.memory_gb), self.bounds):
                 indices.append(0 if high == low else min(
                     self.bins - 1, max(0, int((value - low) * self.bins / (high - low)))))
-            self.counts[indices[0] * self.bins + indices[1]] += 1
+            group = indices[0] * self.bins + indices[1]
+            self.counts[group] += 1
+            observed.append(group)
+        if self.recent is not None:
+            if len(self.recent) == self.recent.maxlen:
+                for group in self.recent.popleft():
+                    self.counts[group] -= 1
+            self.recent.append(observed)
+
+    def weighted_groups(self):
+        total = sum(self.counts)
+        return [(cpu, memory, count / total)
+                for (cpu, memory), count in zip(self.groups, self.counts)]
+
+    def fit_score(self):
+        """Expected number of compatible hosts from one host's free CPU and RAM."""
+        groups = self.weighted_groups()
+
+        def fit(cpu, memory):
+            return sum(weight for c, m, weight in groups if cpu + EPSILON >= c and memory + EPSILON >= m)
+
+        return fit
 
     def costs(self, substrate, request, *, per_host=False):
-        total = sum(self.counts)
-        weights = [value / total for value in self.counts]
+        groups = self.weighted_groups()
         divisor = 1 if per_host else len(substrate.servers)
         cache = {}
 
@@ -52,7 +77,7 @@ class OpportunityProfiles:
                 cpu = attrs['cpu'] - substrate.cpu[host]
                 memory = attrs['memory_gb'] - substrate.memory[host]
                 demand = request.vnfs[v]
-                loss = sum(weight for (c, m), weight in zip(self.groups, weights)
+                loss = sum(weight for c, m, weight in groups
                            if cpu + EPSILON >= c and memory + EPSILON >= m
                            and (cpu - demand.cpu + EPSILON < c or memory - demand.memory_gb + EPSILON < m))
                 cache[key] = loss / divisor

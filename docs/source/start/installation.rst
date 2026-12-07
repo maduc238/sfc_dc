@@ -20,7 +20,7 @@ From the repository root, install the two libraries used by the DC simulator:
 .. code-block:: bash
 
     python -m pip install -r requirements-simulation.txt
-    python main.py --config configs/baselines/distributed_hre.yaml --validate-only
+    python main.py --config configs/baselines/distributed_best_fit.yaml --validate-only
 
 On Windows, use ``.venv\Scripts\python.exe`` after creating the virtual
 environment. The new simulator needs NetworkX and PyYAML only. Continue to the

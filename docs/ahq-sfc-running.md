@@ -26,24 +26,23 @@ Mỗi YAML trong `configs/hybrid` là một cấu hình độc lập. Tất cả
 | `distributed_hybrid_static_qa.yaml` | Adapter QA; mặc định disabled, kiểm tra fallback SA |
 | `distributed_hybrid_adaptive_qa.yaml` | Rule policy hướng QA; mặc định chưa cho phép QPU |
 | `distributed_hybrid_learned.yaml` | Model offline mẫu, fit trên seed 11/22, đánh giá seed 42 |
-| `distributed_control_hre.yaml` | HRE không reduction, cùng controller/workload |
 | `distributed_control_best_fit.yaml` | Best-Fit không reduction, cùng controller/workload |
 
 Hai preset QA ở trạng thái mặc định **không phải benchmark phần cứng quantum**. Preset static QA disabled có thể khác SA vì một lần thử disabled chiếm slot call và fallback dùng stream seed riêng.
 
-Để so sánh trong môi trường CPU, dùng HRE/Best-Fit, exact, SA, QAOA simulator và adaptive với `quantum_backend: qaoa_sim`. Giữ `hybrid.qa.enabled: false`. Hai preset QA disabled chỉ kiểm tra fallback, không cung cấp kết quả mô phỏng quantum annealing.
+Để so sánh trong môi trường CPU, dùng Best-Fit, exact, SA, QAOA simulator và adaptive với `quantum_backend: qaoa_sim`. Giữ `hybrid.qa.enabled: false`. Hai preset QA disabled chỉ kiểm tra fallback, không cung cấp kết quả mô phỏng quantum annealing.
 
 Chạy nhiều seed và xuất bảng tổng hợp:
 
 ```bash
-python -m virne.distributed.hybrid.benchmark --configs configs/hybrid/distributed_control_hre.yaml configs/hybrid/distributed_hybrid_exact.yaml configs/hybrid/distributed_hybrid_sa.yaml configs/hybrid/distributed_hybrid_qaoa_sim.yaml configs/hybrid/distributed_ahq_adaptive.yaml --seeds 11 22 33 --output results/hybrid/my-comparison
+python -m virne.distributed.hybrid.benchmark --configs configs/hybrid/distributed_control_best_fit.yaml configs/hybrid/distributed_hybrid_exact.yaml configs/hybrid/distributed_hybrid_sa.yaml configs/hybrid/distributed_hybrid_qaoa_sim.yaml configs/hybrid/distributed_ahq_adaptive.yaml --seeds 11 22 33 --output results/hybrid/my-comparison
 ```
 
 Thư mục output phải chưa tồn tại. Công cụ kiểm tra workload/controller giống nhau và đối chiếu workload hash theo seed, lưu từng run cùng `comparison.csv/json` và `aggregate.csv/json`. Khoảng bootstrap 95% dựa trên các seed đã chạy; một seed không có khoảng tin cậy. Ba seed phù hợp kiểm tra workflow, chưa đủ để kết luận hiệu quả nghiên cứu. Không gộp kết quả có topology, workload hoặc budget khác nhau mà không phân tích riêng.
 
 ## Quyết định placement
 
-1. Tạo incumbent bằng HRE (hoặc Best-Fit/FFD theo `incumbent_solver`).
+1. Tạo nghiệm ban đầu bằng Best-Fit. Có thể chọn FFD qua `incumbent_solver`.
 2. Chọn tối đa `max_dcs` DC, ưu tiên DC của incumbent và proximity tới ingress.
 3. Chọn tối đa `max_neighborhoods` tập VNF cho mỗi DC, kích thước `neighborhood_size`. Ưu tiên các VNF ít host khả thi, demand bandwidth lớn và VNF chưa được đặt. Cố định các VNF khác; khi cần, tạo seed placement chỉ xét compute.
 4. Lọc CPU/RAM, cấm dùng host của VNF cố định, kiểm tra đường residual tới ingress/neighbor đã cố định khi có. Thu hẹp còn `candidates_per_vnf` host và giữ host của incumbent. Các kiểm tra đường theo cặp chưa bảo đảm bandwidth toàn chuỗi.
@@ -137,6 +136,6 @@ Ngoài các file cũ, mỗi làn chạy có:
 
 Kiểm thử local bao gồm QUBO exhaustive, statevector QAOA đối chiếu nghiệm giải tích, seed, rescue, incumbent preservation, fallback, CPU/RAM/BW/SLA, queue, deadline, stale snapshot, tích phân năng lượng và hợp đồng SDK D-Wave bằng test double. Chưa xác thực trên QPU thật và chưa chứng minh quantum speedup.
 
-HRE và AHQ-SFC dùng cùng scheduler migration classical, cùng overhead và cost. QAOA chưa giải reconfiguration. Chi tiết state transfer, reservation, downtime và kết quả nằm trong [mô hình hệ thống](distributed-data-centers.md).
+Best-Fit và AHQ-SFC dùng chung planner migration, mô hình chi phí và giới hạn chuyển. QAOA chưa giải reconfiguration. Chi tiết state transfer, reservation, downtime và kết quả nằm trong [mô hình hệ thống](distributed-data-centers.md).
 
 AHQ-SFC cross-DC chain, CP-SAT joint optimum, online bandit exploration và model noise thiết bị đầy đủ chưa được triển khai. Các baseline cross-DC classical cũ vẫn dùng được riêng. Xem [note thiết kế AHQ-SFC](adaptive-hybrid-quantum-sfc.md) để biết cơ sở lựa chọn.

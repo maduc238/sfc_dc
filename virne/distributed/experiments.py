@@ -11,12 +11,12 @@ import uuid
 
 import yaml
 
-from virne.distributed.config import _merge, load_config, validate_config
+from virne.distributed.config import _merge, load_config, migration_environment, validate_config
 from virne.distributed.hybrid.benchmark import PAIRED_FIELDS, run_benchmark, validate_jobs
 from virne.distributed.model import Substrate
 
 
-DEFAULT_STUDY = Path(__file__).resolve().parents[2] / 'configs/experiments/distributed_study.yaml'
+DEFAULT_STUDY = Path(__file__).resolve().parents[2] / 'configs/experiments/archive/distributed_study.yaml'
 REPORT_METRICS = ('window_acceptance_ratio', 'window_accepted_requests',
                   'window_energy_kwh', 'window_energy_kwh_per_accepted_request',
                   'window_energy_kwh_per_served_vnf_hour', 'window_mean_service_latency_ms',
@@ -75,10 +75,19 @@ def load_study(path):
     profiles = study.get('profiles', {})
     if not isinstance(profiles, dict) or any(
         not isinstance(name, str) or name == 'standard' or not isinstance(overrides, dict)
-        or not overrides or set(overrides) - {'topology', 'workload', 'control_plane'}
+        or not overrides or set(overrides) - {'topology', 'workload', 'control_plane', 'measurement', 'hybrid'}
         for name, overrides in profiles.items()
     ):
-        raise ValueError('Profiles may override topology, workload and control_plane for every method')
+        raise ValueError('Unsupported study profile settings')
+    for overrides in profiles.values():
+        geometry = overrides.get('hybrid', {})
+        if (not isinstance(geometry, dict) or set(geometry) - {
+                'neighborhood_size', 'candidates_per_vnf', 'max_variables', 'fit_variable_budget', 'guided', 'qaoa'}
+                or not isinstance(geometry.get('guided', {}), dict)
+                or set(geometry.get('guided', {})) - {'persistence_requests', 'incumbent_budget_fraction'}
+                or not isinstance(geometry.get('qaoa', {}), dict)
+                or set(geometry.get('qaoa', {})) - {'sampling_budget_fraction'}):
+            raise ValueError('Backend profiles may share search geometry, persistence and the QAOA time allowance')
     for name, stage in study['stages'].items():
         if not isinstance(stage, dict) or set(stage) != {'duration_hours', 'warmup_hours', 'seeds'}:
             raise ValueError(f'Invalid stage settings: {name}')
@@ -109,7 +118,7 @@ def integrated_hours(factors, start, end):
 
 
 def study_configs(root, rhos, methods, duration_hours, warmup_hours, study_path=DEFAULT_STUDY,
-                  detail=None, profile='standard'):
+                  detail=None, profile='standard', *, allow_colocation=None):
     """Every method receives the same physical network, workload and system costs."""
     study_path = Path(study_path).resolve()
     study = load_study(study_path)
@@ -129,6 +138,8 @@ def study_configs(root, rhos, methods, duration_hours, warmup_hours, study_path=
         c = _merge(load_config(source), study['common'])
         if profile != 'standard':
             c = _merge(c, study['profiles'][profile])
+        if allow_colocation is not None:
+            c['solver']['allow_colocation'] = allow_colocation
         if detail is not None:
             c['output']['detail'] = detail
         c['workload'].update(duration_hours=duration_hours, hourly_multipliers=factors)
@@ -141,6 +152,7 @@ def study_configs(root, rhos, methods, duration_hours, warmup_hours, study_path=
     base = next(iter(templates.values()))
     cpu = sum(dc['num_servers'] * dc.get('cpu', base['topology']['server']['cpu'])
               for dc in base['topology']['data_centers'])
+    # With three equally likely resource classes, each resource multiplier has mean one.
     mean_request_cpu = sum(base['workload']['vnfs_per_request']) / 2 * sum(base['workload']['cpu']) / 2
     configs, loads = {}, []
     for rho, label in zip(rhos, labels):
@@ -159,9 +171,11 @@ def study_configs(root, rhos, methods, duration_hours, warmup_hours, study_path=
         first = configs[(label, methods[0])]
         for method in methods[1:]:
             c = configs[(label, method)]
-            for key in ('topology', 'workload', 'control_plane', 'migration', 'power', 'measurement'):
+            for key in ('topology', 'workload', 'control_plane', 'power', 'measurement'):
                 if c[key] != first[key]:
                     raise ValueError(f'Study baselines must share {key} settings: {method}')
+            if migration_environment(c) != migration_environment(first):
+                raise ValueError(f'Study baselines must share migration settings for transport, cost and timing: {method}')
             for key in ('scope', 'allow_colocation', 'k_paths'):
                 if c['solver'][key] != first['solver'][key]:
                     raise ValueError(f'Study baselines must share solver.{key}: {method}')
@@ -180,13 +194,17 @@ def study_configs(root, rhos, methods, duration_hours, warmup_hours, study_path=
               'mean_request_cpu': mean_request_cpu, 'methods': list(methods), 'loads': loads,
               'controller_latency_mode': base['control_plane']['latency_mode'],
               'quantum_execution': 'CPU_statevector_only',
-              'assumptions': ['Synthetic daily Poisson arrivals; not a production trace',
+              'assumptions': [('Synthetic daily arrivals with Markov-modulated regional bursts'
+                               if base['workload']['bursts']['enabled'] else
+                               'Synthetic daily Poisson arrivals; not a production trace'),
                               f"Exponential service lifetime, mean {base['workload']['mean_lifetime_hours']:g} hours",
                               f"Embedding scope: {base['solver']['scope']}; {len(dcs)} distributed DCs",
-                              'Identical serial intra-DC migration and costs for every method',
+                              'Shared serial intra-DC migration model and cost parameters',
                               'Admission cohort uses arrival time; power excludes warm-up and drain']}
     if profile != 'standard':
         design['profile'] = profile
+    if base['workload']['demand_mix']['mode'] != 'uniform':
+        design['assumptions'].append('Same SFC demand bundles per hour in phased and shuffled workload orders')
     return configs, design
 
 

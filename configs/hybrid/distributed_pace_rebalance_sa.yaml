@@ -1,0 +1,33 @@
+# The study supplies the shared 512-server topology, workload and migration limits.
+schema_version: 1
+simulation: distributed_dc
+experiment: {name: distributed_pace_rebalance_sa, seed: 42, output_dir: results/hybrid}
+solver: {name: pace_sfc, scope: single_dc, allow_colocation: false, k_paths: 4}
+hybrid:
+  incumbent_solver: best_fit
+  placement_encoding: binary_choices
+  neighborhood_size: 8
+  candidates_per_vnf: 2
+  max_variables: 8
+  max_backend_calls: 2
+  max_validations: 16
+  budget_ms: 500.0
+  guided:
+    enabled: true
+    persistence_requests: 1
+    incumbent_budget_fraction: 0.8
+    profile_history_requests: 256
+    fragmentation_weight: 16.0
+    rack_uplink_weight: 0.05
+    migration_fragmentation_weight: 0.18
+  policy:
+    name: rule
+    static_backend: exact
+    exact_max_assignments: 16
+    probe_interval: 1
+    quantum_expected_ms: 20.0
+  qaoa: {max_variables: 8, layers: 2, evaluations: 18, shots: 192, sampling_budget_fraction: 0.5}
+  sa: {reads: 32, sweeps: 48}
+  qa: {enabled: false}
+migration: {enabled: true}
+output: {detail: summary}

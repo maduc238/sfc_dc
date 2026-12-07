@@ -84,7 +84,7 @@ solver:
   allow_colocation: false
   k_paths: 4
 hybrid:
-  incumbent_solver: hre
+  incumbent_solver: best_fit
   max_dcs: 2
   neighborhood_size: 4
   candidates_per_vnf: 3

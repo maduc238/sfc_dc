@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import re
@@ -11,9 +12,10 @@ import uuid
 
 import yaml
 
+from virne.distributed.config import migration_environment, validate_amodcd_seeds
 from virne.distributed.experiments import load_study, study_configs
 from virne.distributed.hybrid.benchmark import execute_jobs, validate_jobs
-from virne.distributed.model import Substrate
+from virne.distributed.model import DEMAND_CLASSES, Substrate
 from virne.distributed.runner import run, source_fingerprint
 
 
@@ -38,20 +40,23 @@ def _labels(values, kind):
 
 
 def environment_hash(config):
-    matched = {key: config[key] for key in ('topology', 'workload', 'migration', 'control_plane', 'power', 'measurement')}
+    matched = {key: config[key] for key in ('topology', 'workload', 'control_plane', 'power', 'measurement')}
+    matched['migration'] = migration_environment(config)
     matched['placement'] = {key: config['solver'][key] for key in ('scope', 'allow_colocation', 'k_paths')}
     return digest(matched)
 
 
-def _scenario(study_path, study, path):
+def _scenario(study_path, study, path, *, suite_stage=None, suite_jobs=None):
     spec = _yaml(path)
-    required = {'schema_version', 'simulation', 'name', 'stage', 'study', 'rhos', 'references'}
+    required = {'schema_version', 'simulation', 'name', 'stage', 'study', 'references'}
     if (not isinstance(spec, dict) or not required <= spec.keys()
-            or spec.keys() - required - {'group', 'methods', 'profile', 'jobs'}
+            or spec.keys() - required - {'group', 'methods', 'profile', 'jobs', 'output_dir', 'allow_colocation', 'rhos'}
             or spec['simulation'] != 'distributed_scenario' or spec['schema_version'] != 1
             or not isinstance(spec['study'], str) or (path.parent / spec['study']).resolve() != study_path):
         raise ValueError(f'Invalid scenario or parent study in {path}')
     name, = _labels([spec['name']], 'scenario')
+    if 'output_dir' in spec and (not isinstance(spec['output_dir'], str) or not spec['output_dir'].strip()):
+        raise ValueError(f'Invalid scenario output directory in {path}')
     if ('group' in spec) == ('methods' in spec):
         raise ValueError(f'{name} requires exactly one of group or methods')
     groups = study.get('method_groups', {})
@@ -61,29 +66,40 @@ def _scenario(study_path, study, path):
     references = _labels(spec['references'], 'reference')
     if set(references) - set(methods):
         raise ValueError(f'All references must run in scenario {name}')
-    rhos = spec['rhos']
+    rhos = spec.get('rhos', study['offered_cpu_ratios'])
     if not isinstance(rhos, list) or not rhos or any(type(r) not in (int, float) for r in rhos):
         raise ValueError(f'Invalid load ratios in {name}')
     if not isinstance(spec['stage'], str) or spec['stage'] not in study['stages']:
         raise ValueError(f'Unknown stage in {name}')
-    stage = study['stages'][spec['stage']]
-    jobs = validate_jobs(spec.get('jobs', study['execution']['jobs']))
+    stage_name = suite_stage or spec['stage']
+    stage = study['stages'][stage_name]
+    jobs = validate_jobs(spec.get('jobs', study['execution']['jobs']) if suite_jobs is None else suite_jobs)
     profile = spec.get('profile', 'standard')
     if not isinstance(profile, str):
         raise ValueError(f'Invalid profile in {name}')
+    if 'allow_colocation' in spec and type(spec['allow_colocation']) is not bool:
+        raise ValueError(f'{name} allow_colocation must be a YAML boolean')
     configs, design = study_configs('.', rhos, methods, stage['duration_hours'], stage['warmup_hours'],
-                                    study_path, detail='summary', profile=profile)
+                                    study_path, detail='summary', profile=profile,
+                                    allow_colocation=spec.get('allow_colocation'))
     Substrate(next(iter(configs.values())))
     for config in configs.values():
         config['experiment']['output_dir'] = 'results/distributed/standalone'
         if not config['migration']['enabled']:
             raise ValueError(f'{name} requires the shared migration model')
+        if config['solver']['name'] == 'amodcd':
+            validate_amodcd_seeds(config, stage['seeds'])
+            if find_spec('torch') is None:
+                raise ValueError(f'{name} requires PyTorch for A-MODCD CPU forecasting')
+        if (config['hybrid']['policy']['name'] == 'qaoa_probe' or config['hybrid']['fragmentation']['backend'] in
+                ('qaoa_sim', 'qaoa_components')) and find_spec('numpy') is None:
+            raise ValueError(f'{name} requires NumPy for CPU statevector sampling')
         if config['hybrid']['policy']['name'] == 'learned':
             from virne.distributed.hybrid.policy import SelectionPolicy
             SelectionPolicy(config['hybrid'])
     metadata = {k: design[k] for k in ('num_servers', 'num_data_centers', 'topology_sha256', 'duration_hours',
                                         'warmup_hours', 'measurement_hours', 'loads')}
-    metadata.update(name=name, stage=spec['stage'], profile=profile, seeds=stage['seeds'], jobs=jobs,
+    metadata.update(name=name, stage=stage_name, profile=profile, seeds=stage['seeds'], jobs=jobs,
                     methods=methods, references=references, runs=len(configs) * len(stage['seeds']))
     return metadata, configs
 
@@ -94,21 +110,31 @@ def evaluation_design(entry):
     if not isinstance(raw, dict):
         raise ValueError('Expected an evaluation or scenario YAML')
     single = raw.get('simulation') == 'distributed_scenario'
-    if single and not isinstance(raw.get('study'), str):
-        raise ValueError('A scenario must name its parent study YAML')
-    study_path = (entry.parent / raw['study']).resolve() if single else entry
+    suite = raw.get('simulation') == 'distributed_suite'
+    if (single or suite) and not isinstance(raw.get('study'), str):
+        raise ValueError('A scenario or suite must name its parent study YAML')
+    required = {'schema_version', 'simulation', 'study', 'scenarios', 'output_dir'}
+    if suite and (raw.get('schema_version') != 1 or not required <= raw.keys()
+                  or raw.keys() - required - {'stage', 'jobs'}):
+        raise ValueError(f'Invalid distributed suite in {entry}')
+    study_path = (entry.parent / raw['study']).resolve() if single or suite else entry
     study = load_study(study_path)
-    options = study.get('evaluation')
+    suite_stage = raw.get('stage') if suite else None
+    suite_jobs = validate_jobs(raw['jobs']) if suite and 'jobs' in raw else None
+    if suite and 'stage' in raw and (not isinstance(suite_stage, str) or suite_stage not in study['stages']):
+        raise ValueError('Suite stage must name a stage in its study')
+    options = {k: raw[k] for k in ('scenarios', 'output_dir')} if suite else study.get('evaluation')
     if (study.get('simulation') != 'distributed_evaluation' or not isinstance(options, dict)
             or set(options) != {'output_dir', 'scenarios'}
             or not isinstance(options['output_dir'], str) or not options['output_dir'].strip()
             or not isinstance(options['scenarios'], list) or not options['scenarios']
             or any(not isinstance(v, str) or not v.strip() for v in options['scenarios'])):
         raise ValueError(f'Invalid distributed evaluation settings in {study_path}')
-    files = [entry] if single else [(study_path.parent / p).resolve() for p in options['scenarios']]
-    plans = [_scenario(study_path, study, path) for path in files]
+    files = [entry] if single else [(entry.parent / p).resolve() for p in options['scenarios']]
+    plans = [_scenario(study_path, study, path, suite_stage=suite_stage, suite_jobs=suite_jobs) for path in files]
     _labels([meta['name'] for meta, _ in plans], 'scenario')
-    return Path(options['output_dir']).expanduser().resolve(), plans
+    output = raw.get('output_dir', options['output_dir']) if single else options['output_dir']
+    return Path(output).expanduser().resolve(), plans
 
 
 def _document(path, value, *, as_yaml=False):
@@ -162,6 +188,9 @@ def match_workload(seen, row):
     key = row['scenario'], row['load'], row['seed']
     offered = tuple(row[k] for k in ('environment_sha256', 'workload_sha256', 'migration_profiles_sha256',
                                      'num_requests', 'window_offered_requests'))
+    offered += tuple(row.get(k) for k in ('traffic_regime_sha256', 'window_burst_offered_requests',
+                                          'window_calm_offered_requests'))
+    offered += tuple(row.get('window_' + label + '_offered_requests') for label in DEMAND_CLASSES)
     if seen.setdefault(key, offered) != offered:
         raise ValueError(f'Mismatched workload, migration profiles or environment for {key}')
 
@@ -203,7 +232,7 @@ def _method_index(common, scenario, configs, method):
             'scenario': scenario['name'], 'method': method, 'configs': settings}
 
 
-def evaluate(entry, *, resume=None, validate_only=False):
+def evaluate(entry, *, resume=None, validate_only=False, report=False):
     base, plans = evaluation_design(entry)
     for scenario, _ in plans:
         print(f"{scenario['name']}: {scenario['runs']} trials, {scenario['num_servers']} servers, "
@@ -255,5 +284,9 @@ def evaluate(entry, *, resume=None, validate_only=False):
             done += 1
             print(f"[{name} {done}/{total}] {row['method']} {row['load']} seed={row['seed']} "
                   f"{row['accepted_requests']}/{row['num_requests']} accepted", flush=True)
-    print(f'Complete. Summarize with: python summarize_results.py --dir "{root}"', flush=True)
+    if report:
+        from virne.distributed.report import summarize
+        summarize(root, show_comparison=True)
+    else:
+        print(f'Complete. Summarize with: python summarize_results.py --dir "{root}"', flush=True)
     return root

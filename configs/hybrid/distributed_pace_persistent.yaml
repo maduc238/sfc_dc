@@ -1,0 +1,19 @@
+schema_version: 1
+simulation: distributed_dc
+experiment: {name: distributed_pace_persistent, seed: 42, output_dir: results/hybrid}
+solver: {name: pace_sfc, scope: single_dc, allow_colocation: false, k_paths: 4}
+hybrid:
+  incumbent_solver: best_fit
+  max_backend_calls: 2
+  max_validations: 16
+  budget_ms: 500.0
+  neighborhood_size: 6
+  candidates_per_vnf: 3
+  max_variables: 16
+  fit_variable_budget: true
+  qaoa: {sampling_budget_fraction: 0.5}
+  guided: {enabled: true, adaptive_validation: true, pressure_threshold: 0.75, persistence_requests: 8, incumbent_budget_fraction: 0.9}
+  policy: {name: rule, static_backend: exact, quantum_backend: qaoa_sim}
+  qa: {enabled: false}
+migration: {enabled: true}
+output: {detail: summary}

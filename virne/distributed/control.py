@@ -16,7 +16,7 @@ from virne.distributed.migration import MigrationManager, generate_profiles
 from virne.distributed.validation import EmbeddingValidator
 
 
-def execute_events(config, substrate, solver, requests):
+def execute_events(config, substrate, solver, requests, *, packing_observer=None):
     control = config['control_plane']
     enabled = control['enabled']
     timeout_s = control['decision_timeout_ms'] / 1000 if enabled else 0.0
@@ -33,11 +33,14 @@ def execute_events(config, substrate, solver, requests):
     records, allocations, snapshots, calls, decisions = [], [], [], [], []
     migration_decisions, current_intervals = [], {}
     profiles = generate_profiles(config, requests)
-    migration = MigrationManager(config, substrate, profiles)
+    migration = MigrationManager(config, substrate, profiles, getattr(solver, 'profiles', None),
+                                 packing_observer=packing_observer)
     if config['migration']['enabled'] and config['migration']['interval_s'] < horizon:
         heapq.heappush(events, (config['migration']['interval_s'], 6, -1))
     counters, integrals = Counter(), Counter()
     audit = EmbeddingValidator(config)
+    observe_arrival = getattr(solver, 'observe_arrival', None)
+    observe_departure = getattr(solver, 'observe_departure', None)
     previous = 0.0
     peak_active_servers = 0
 
@@ -110,6 +113,8 @@ def execute_events(config, substrate, solver, requests):
             decision.update(request_id=request.id, admitted=accepted, final_reason=reason,
                             admission_delay_ms=delay_ms, fallback_used=fallback_used)
             decisions.append(decision)
+            if migration.repacking is not None:
+                migration.repacking.observe(request, now, decision, dcs[0] if accepted else None)
             if hasattr(solver, 'observe_completion'):
                 solver.observe_completion(decision)
             for call in job['calls']:
@@ -180,6 +185,15 @@ def execute_events(config, substrate, solver, requests):
             return
         if not substrate.active:
             return
+        if migration.rate_limited is not None:
+            started = time.perf_counter()
+            skipped = migration.rate_limited.skip_reason(now)
+            if skipped is not None:
+                migration_decisions.append({'start_s': now, 'complete_s': now, 'selected_request_id': None,
+                                            'selected_vnf_index': None, 'candidates': 0, 'rejected_candidates': {},
+                                            'wall_time_ms': (time.perf_counter() - started) * 1000,
+                                            'started': False, 'reason': skipped})
+                return
         budget = Budget(config['migration']['budget_ms'])
         plan = migration.planner.choose(substrate, lookup, now, migration.last_completed,
                                         migration.downtime, budget)
@@ -204,6 +218,8 @@ def execute_events(config, substrate, solver, requests):
             migration.cancel_departure(request_id, now)
             current_intervals[request_id]['end_s'] = now
             substrate.release(request_id)
+            if observe_departure is not None:
+                observe_departure(request_id)
             event = 'departure'
         elif event_type == 1:
             migration_id = request_id
@@ -230,6 +246,8 @@ def execute_events(config, substrate, solver, requests):
             event = 'decision_complete'
         elif event_type == 3:
             request = lookup[request_id]
+            if observe_arrival is not None:
+                observe_arrival(request)
             if arrival_times is not None:
                 arrival_times.append(now)
             if enabled:

@@ -76,10 +76,10 @@ YAML directly with `main.py`; installing the `virne` package is unnecessary.
 
 ```bash
 python -m pip install -r requirements-simulation.txt
-python main.py --config configs/baselines/distributed_hre.yaml
+python main.py --config configs/baselines/distributed_best_fit.yaml
 ```
 
-The DC simulator requires only NetworkX and PyYAML. Use a Python 3.12+ environment.
+The standalone heuristics use NetworkX and PyYAML. The cloud comparison also uses NumPy for statevector simulation and PyTorch for demand forecasting on CPU. Use a Python 3.12+ environment.
 It supports CPU/RAM constraints, bandwidth-aware routing, optional latency SLOs,
 online arrivals/departures, and time-integrated server/network energy.
 
@@ -88,25 +88,23 @@ online arrivals/departures, and time-integrated server/network energy.
 | `configs/baselines/distributed_random.yaml` | Seeded random placement |
 | `configs/baselines/distributed_ffd.yaml` | Distributed First-Fit Decreasing |
 | `configs/baselines/distributed_best_fit.yaml` | Distributed Best-Fit |
-| `configs/baselines/distributed_hre.yaml` | Distributed HRE-inspired heuristic |
 | `configs/baselines/distributed_cross_dc.yaml` | Allow a chain to span data centers |
-| `configs/baselines/distributed_hre_fat_tree.yaml` | Full k-ary fat-tree DC fabrics |
 
-Every preset uses the same offered workload and 64-server compute budget. HRE is an explicitly documented adaptation of the supplied paper, not an exact reproduction; the paper's VNFG and ONP splitting baselines are not implemented.
+Every standalone preset uses the same offered workload and 64-server compute budget.
 
 ```bash
 # Validate without running
-python main.py --config configs/baselines/distributed_hre.yaml --validate-only
+python main.py --config configs/baselines/distributed_best_fit.yaml --validate-only
 
-# Run another baseline
-python main.py --config configs/baselines/distributed_best_fit.yaml
+# Compare placement and migration on the same 512 servers
+SFC_PYTHON=python3 bash run.sh --config configs/experiments/distributed_study.yaml
 
 # Verify the distributed simulator without installing the legacy RL stack
 python -m pip install -r requirements-hybrid.txt
 python -m unittest discover -s tests/distributed -v
 ```
 
-Results are saved in unique directories under `results/distributed/<experiment-name>/`, including resolved YAML, topology, workload, placements, per-request/per-event CSVs, per-DC metrics and summaries.
+The study writes compact results to `results/distributed/cloud-comparison/` and builds `report/comparison.md` and paired-seed CSVs. Use `configs/experiments/distributed_local.yaml` for the same comparison on two seeds and `configs/experiments/packing_benchmark.yaml` for a fixed-input comparison of the CPU-simulated QAOA and classical backends. [Study protocol](docs/pace-sfc.md#bộ-so-sánh-distributed-cloud)
 
 See the [Vietnamese model and experiment guide](docs/distributed-data-centers.md) for setup, parameters, algorithm definitions, units, paper correspondence and limitations.
 

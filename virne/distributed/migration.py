@@ -5,7 +5,7 @@ implementation: images are ready, state is uncompressed, and bandwidth is fixed
 after reservation. No future arrivals or request holding times enter planning.
 """
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from itertools import pairwise
 import random
@@ -100,6 +100,11 @@ class MigrationPlan:
     changes: int
     gain: float = 0.0
     energy_saving_j: float = 0.0
+    compatible_host_gain: float = 0.0
+    repacking_version: int | None = None
+    repacking_probes: int = 0
+    repacking_probe_gain: int = 0
+    repacking_qaoa_improved: bool = False
 
 
 def after_cutover(substrate, plan, key):
@@ -113,26 +118,32 @@ def after_cutover(substrate, plan, key):
     return view
 
 
-def score_plan(substrate, plan, settings):
+def score_plan(substrate, plan, settings, *, server_energy_only=False):
     objective = settings['objective']
     horizon = objective['horizon_s']
     if plan.transfer.total_s > horizon:
         raise MigrationRejected('forecast_horizon')
+
+    def power(view):
+        if server_energy_only:
+            return view.server_power_w(plan.source) + view.server_power_w(plan.target)
+        return view.snapshot()['power_w']
+
     view = substrate.fork()
     view.reserve_temporary('forecast', plan.reservation, plan.standby_cpu,
                            plan.copy_cpu, plan.copy_bandwidth)
-    preparing_power = view.snapshot()['power_w']
+    preparing_power = power(view)
     view.paused_cpu[plan.source] += plan.request.vnfs[plan.vnf_index].cpu
-    stopped_power = view.snapshot()['power_w']
+    stopped_power = power(view)
     view = after_cutover(view, plan, 'forecast')
-    cleanup_power = view.snapshot()['power_w']
+    cleanup_power = power(view)
     view.release_temporary('forecast')
-    new_power = view.snapshot()['power_w']
+    new_power = power(view)
     predicted_energy = (preparing_power * (settings['setup_s'] + plan.transfer.precopy_s)
                         + stopped_power * plan.transfer.downtime_s
                         + cleanup_power * settings['cleanup_s']
                         + new_power * (horizon - plan.transfer.total_s))
-    plan.energy_saving_j = substrate.snapshot()['power_w'] * horizon - predicted_energy
+    plan.energy_saving_j = power(substrate) * horizon - predicted_energy
     plan.gain = (objective['energy_weight'] * plan.energy_saving_j / objective['energy_reference_j']
                  + objective['latency_weight'] * (plan.old.latency_ms - plan.new.latency_ms)
                  / objective['latency_reference_ms'] - objective['migration_weight'] * plan.cost)
@@ -140,21 +151,53 @@ def score_plan(substrate, plan, settings):
 
 
 class MigrationPlanner:
-    def __init__(self, config, profiles):
+    def __init__(self, config, profiles, opportunities=None):
         self.settings = config['migration']
         self.profiles = profiles
         self.audit = EmbeddingValidator(config)
+        self.fragmentation_weight = config['hybrid']['guided']['migration_fragmentation_weight']
+        self.opportunities = None
+        if self.fragmentation_weight:
+            from virne.distributed.hybrid.guided import OpportunityProfiles
+            self.opportunities = opportunities if opportunities is not None else OpportunityProfiles(config)
         self.last_search = {}
 
-    def make_plan(self, substrate, request, index, target):
+    @staticmethod
+    def headroom(substrate, host):
+        attrs = substrate.graph.nodes[host]
+        return attrs['cpu'] - substrate.cpu[host], attrs['memory_gb'] - substrate.memory[host]
+
+    def score(self, substrate, plan, fit=None):
+        score_plan(substrate, plan, self.settings)
+        if self.opportunities is None:
+            return plan.gain
+        if fit is None:
+            fit = self.opportunities.fit_score()
+        src_cpu, src_mem = self.headroom(substrate, plan.source)
+        dst_cpu, dst_mem = self.headroom(substrate, plan.target)
+        vnf = plan.request.vnfs[plan.vnf_index]
+        plan.compatible_host_gain = (
+            fit(src_cpu + vnf.cpu, src_mem + vnf.memory_gb) - fit(src_cpu, src_mem)
+            + fit(dst_cpu - vnf.cpu, dst_mem - vnf.memory_gb) - fit(dst_cpu, dst_mem))
+        plan.gain += self.fragmentation_weight * plan.compatible_host_gain
+        return plan.gain
+
+    def completion_reason(self, substrate, plan):
+        self.score(substrate, plan)
+        return 'no_improvement' if plan.gain <= self.settings['objective']['minimum_improvement'] else None
+
+    def embed_move(self, substrate, request, placement, old, index):
+        return self.audit.evaluate(substrate, request, placement)
+
+    def make_plan(self, substrate, request, index, target, *, fit=None):
         old = substrate.active[request.id]
         source = old.placement[index]
         graph = substrate.graph
-        if (source == target or target in old.placement.values()
+        if (source == target or (not self.audit.settings['allow_colocation'] and target in old.placement.values())
                 or graph.nodes[source]['dc'] != graph.nodes[target]['dc']):
             raise MigrationRejected('placement_scope')
         placement = {**old.placement, index: target}
-        new, reason = self.audit.evaluate(substrate.without_request(request.id), request, placement)
+        new, reason = self.embed_move(substrate.without_request(request.id), request, placement, old, index)
         if new is None:
             raise MigrationRejected(reason)
         hold = {e: max(0.0, amount - old.bandwidth.get(e, 0.0)) for e, amount in new.bandwidth.items()}
@@ -207,12 +250,73 @@ class MigrationPlanner:
                              bandwidth, transfer, reservation, after, standby_cpu, copy_cpu,
                              copy_bandwidth, cost, changes)
         try:
-            score_plan(substrate, plan, self.settings)
+            self.score(substrate, plan, fit)
         except ValueError as error:
             if isinstance(error, MigrationRejected):
                 raise
             raise MigrationRejected('temporary_capacity') from error
         return plan
+
+    def _consolidation_candidates(self, substrate, tasks, budget):
+        for _, rid, index in sorted(tasks):
+            budget.check()
+            old = substrate.active[rid]
+            source = old.placement[index]
+            targets = [h for h in substrate.servers if h != source
+                       and (self.audit.settings['allow_colocation'] or h not in old.placement.values())
+                       and substrate.cpu[h] > EPSILON
+                       and substrate.graph.nodes[h]['dc'] == substrate.graph.nodes[source]['dc']]
+            targets.sort(key=lambda h: (-substrate.cpu[h] / substrate.graph.nodes[h]['cpu'], h))
+            for target in targets:
+                yield rid, index, target
+
+    def _fragmentation_candidates(self, substrate, tasks, lookup, fit, budget):
+        graph = substrate.graph
+        headroom = {h: self.headroom(substrate, h) for h in substrate.servers}
+        scores = {h: fit(*capacity) for h, capacity in headroom.items()}
+        occupied = {}
+        for h in substrate.servers:
+            if substrate.cpu[h] > EPSILON:
+                occupied.setdefault(graph.nodes[h]['dc'], []).append(h)
+        obj, power = self.settings['objective'], substrate.power_config
+        shutdown = ((power['server_idle_w'] - power['server_off_w']) * obj['horizon_s']
+                    * obj['energy_weight'] / obj['energy_reference_j'])
+        buffer = self.settings['copy_buffer_mb'] / 1000.0
+        copy_cpu = self.settings['copy_cpu']
+        weight = self.fragmentation_weight
+        ranked = []
+        for usage, rid, index in tasks:
+            budget.check()
+            h = substrate.active[rid].placement[index]
+            cpu, mem = headroom[h]
+            if cpu + EPSILON < copy_cpu or mem + EPSILON < buffer:
+                continue
+            vnf = lookup[rid].vnfs[index]
+            gain = weight * (fit(cpu + vnf.cpu, mem + vnf.memory_gb) - scores[h])
+            if substrate.cpu[h] <= vnf.cpu + EPSILON and substrate.memory[h] <= vnf.memory_gb + EPSILON:
+                gain += shutdown
+            if gain > EPSILON:
+                ranked.append((-gain, usage, rid, index, h))
+
+        shortlist = []
+        for value, _, rid, index, source in sorted(ranked)[:self.settings['max_candidates']]:
+            used_hosts = set(substrate.active[rid].placement.values())
+            vnf = lookup[rid].vnfs[index]
+            candidates = []
+            for target in occupied.get(graph.nodes[source]['dc'], ()):
+                budget.check()
+                cpu, mem = headroom[target]
+                if (target in used_hosts or cpu + EPSILON < vnf.cpu + copy_cpu
+                        or mem + EPSILON < vnf.memory_gb + buffer):
+                    continue
+                loss = weight * (scores[target] - fit(cpu - vnf.cpu, mem - vnf.memory_gb))
+                if value + loss < -EPSILON:
+                    cross_rack = graph.nodes[source].get('rack') != graph.nodes[target].get('rack')
+                    candidates.append((value + loss, cross_rack, rid, index, target))
+            # Spread the expensive routing checks across different source VNFs.
+            shortlist.extend(sorted(candidates)[:4])
+        for _, _, rid, index, target in sorted(shortlist):
+            yield rid, index, target
 
     def choose(self, substrate, lookup, now, last_completed, downtime, budget):
         started = time.perf_counter()
@@ -223,31 +327,26 @@ class MigrationPlanner:
         tasks = [(substrate.cpu[host] / substrate.graph.nodes[host]['cpu'], rid, v)
                  for rid, old in substrate.active.items() for v, host in old.placement.items()
                  if now - last_completed.get(rid, -float('inf')) >= self.settings['cooldown_s']]
+        fit = self.opportunities.fit_score() if self.opportunities is not None else None
+        options = (self._consolidation_candidates(substrate, tasks, budget) if fit is None
+                   else self._fragmentation_candidates(substrate, tasks, lookup, fit, budget))
         try:
-            for _, rid, index in sorted(tasks):
+            for rid, index, target in options:
                 budget.check()
-                old = substrate.active[rid]
-                source = old.placement[index]
-                targets = [h for h in substrate.servers if h not in old.placement.values()
-                           and substrate.cpu[h] > EPSILON
-                           and substrate.graph.nodes[h]['dc'] == substrate.graph.nodes[source]['dc']]
-                targets.sort(key=lambda h: (-substrate.cpu[h] / substrate.graph.nodes[h]['cpu'], h))
-                for target in targets:
-                    budget.check()
-                    if candidates >= self.settings['max_candidates']:
-                        return best
-                    candidates += 1
-                    try:
-                        plan = self.make_plan(substrate, lookup[rid], index, target)
-                    except MigrationRejected as error:
-                        rejected[str(error)] += 1
-                        continue
-                    if downtime.get(rid, 0) + plan.transfer.downtime_s > self.settings['downtime_budget_s'] + EPSILON:
-                        rejected['downtime_budget'] += 1
-                    elif plan.gain <= self.settings['objective']['minimum_improvement']:
-                        rejected['no_improvement'] += 1
-                    elif best is None or plan.gain > best.gain:
-                        best = plan
+                if candidates >= self.settings['max_candidates']:
+                    break
+                candidates += 1
+                try:
+                    plan = self.make_plan(substrate, lookup[rid], index, target, fit=fit)
+                except MigrationRejected as error:
+                    rejected[str(error)] += 1
+                    continue
+                if downtime.get(rid, 0) + plan.transfer.downtime_s > self.settings['downtime_budget_s'] + EPSILON:
+                    rejected['downtime_budget'] += 1
+                elif plan.gain <= self.settings['objective']['minimum_improvement']:
+                    rejected['no_improvement'] += 1
+                elif best is None or plan.gain > best.gain:
+                    best = plan
         except TimeoutError:
             rejected['planning_budget'] += 1
         finally:
@@ -257,13 +356,35 @@ class MigrationPlanner:
         return best
 
 
+class RateLimitedMigrationPlanner(MigrationPlanner):
+    def __init__(self, config, profiles, policy):
+        super().__init__(config, profiles)
+        self.policy = policy
+        self.started = deque()
+
+    def available_cost(self, now):
+        while self.started and now - self.started[0][0] >= 3600:
+            self.started.popleft()
+        if len(self.started) >= self.policy['max_starts_per_hour']:
+            return 0.0
+        return max(0.0, self.policy['max_cost_per_hour'] - sum(cost for _, cost in self.started))
+
+
 class MigrationManager:
     """One plan at a time: prepare -> copy -> stop -> atomic cutover -> cleanup."""
 
-    def __init__(self, config, substrate, profiles):
+    def __init__(self, config, substrate, profiles, opportunities=None, *, packing_observer=None):
         self.settings = config['migration']
         self.substrate = substrate
-        self.planner = MigrationPlanner(config, profiles)
+        self.repacking = None
+        if config['hybrid']['fragmentation']['backend'] != 'standard':
+            from virne.distributed.repacking import ChainRepackingPlanner
+            self.repacking = ChainRepackingPlanner(config, substrate, profiles, observer=packing_observer)
+        self.rate_limited = self.repacking
+        if self.settings.get('strategy') == 'lfo_vnm':
+            from virne.distributed.lfo_vnm import LfoVnmPlanner
+            self.rate_limited = LfoVnmPlanner(config, substrate, profiles)
+        self.planner = self.rate_limited or MigrationPlanner(config, profiles, opportunities)
         self.current = None
         self.records = []
         self.last_completed = {}
@@ -274,6 +395,12 @@ class MigrationManager:
     def start(self, plan, now):
         if self.current is not None:
             return False, 'busy'
+        if self.repacking is not None and plan.repacking_version != self.substrate.version:
+            return False, 'stale_repacking'
+        if self.rate_limited is not None:
+            available = self.rate_limited.available_cost(now)
+            if available <= EPSILON or plan.cost > available + EPSILON:
+                return False, self.rate_limited.cost_limit_reason
         old = self.substrate.active.get(plan.request.id)
         if old != plan.old:
             return False, 'stale'
@@ -283,15 +410,17 @@ class MigrationManager:
             return False, 'downtime_budget'
         try:
             # Re-score this fixed plan only; do not re-route or search at completion.
-            score_plan(self.substrate, plan, self.settings)
-            if plan.gain <= self.settings['objective']['minimum_improvement']:
-                return False, 'no_improvement'
+            reason = self.planner.completion_reason(self.substrate, plan)
+            if reason is not None:
+                return False, reason
             self._serial += 1
             key = self._serial
             self.substrate.reserve_temporary(key, plan.reservation, plan.standby_cpu,
                                              plan.copy_cpu, plan.copy_bandwidth)
         except ValueError:
             return False, 'stale_capacity'
+        if self.rate_limited is not None:
+            self.rate_limited.started.append((now, plan.cost))
         stop = now + self.settings['setup_s'] + plan.transfer.precopy_s
         cutover = stop + plan.transfer.downtime_s
         record = {'migration_id': key, 'request_id': plan.request.id, 'vnf_index': plan.vnf_index,
@@ -305,6 +434,9 @@ class MigrationManager:
                   'predicted_transferred_mbit': plan.transfer.transferred_mbit,
                   'normalized_cost': plan.cost, 'predicted_gain': plan.gain,
                   'predicted_energy_saving_j': plan.energy_saving_j,
+                  'predicted_compatible_host_gain': plan.compatible_host_gain,
+                  'repacking_probe_gain': plan.repacking_probe_gain,
+                  'repacking_qaoa_improved': plan.repacking_qaoa_improved,
                   'planned_route_changes': plan.changes, 'applied_route_changes': 0,
                   'transferred_mbit': 0.0, 'transferred_mbit_hops': 0.0, 'downtime_s': 0.0,
                   'committed': False, 'status': 'preparing', 'reason': '',

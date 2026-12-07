@@ -1,6 +1,6 @@
 """Bounded DC/candidate reduction; never inspect future arrivals or holding times."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 
 import networkx as nx
@@ -20,6 +20,24 @@ class Neighborhood:
     def assignment_count(self):
         return prod(len(hosts) for hosts in self.candidates.values())
 
+    def fit(self, limit):
+        """Keep the warm host for each VNF, then distribute spare bits in rank order."""
+        if sum(map(len, self.candidates.values())) <= limit:
+            return self
+        if len(self.candidates) > limit:
+            return None
+        keep = {v: [self.warm_start.get(v, hosts[0])] for v, hosts in self.candidates.items()}
+        alternatives = {v: [h for h in hosts if h != keep[v][0]] for v, hosts in self.candidates.items()}
+        free = limit - len(keep)
+        for rank in range(max(map(len, alternatives.values()))):
+            for v, hosts in sorted(alternatives.items()):
+                if rank < len(hosts):
+                    if not free:
+                        return replace(self, candidates=keep)
+                    keep[v].append(hosts[rank])
+                    free -= 1
+        return replace(self, candidates=keep)
+
 
 def incremental_server_power(substrate, host, cpu):
     p = substrate.power_config
@@ -28,7 +46,7 @@ def incremental_server_power(substrate, host, cpu):
 
 
 def neighborhoods(substrate, request, incumbent, settings, budget, feedback=None, attempt=0,
-                  host_cost=None, screen=None):
+                  host_cost=None, screen=None, segment_cost=None):
     """Try DCs for each bounded window; freeze other VNFs with CPU/RAM first-fit.
 
     When no incumbent exists, a compute-only seed may be partial. Every unplaced
@@ -159,9 +177,31 @@ def neighborhoods(substrate, request, incumbent, settings, budget, feedback=None
                         candidates[index] = []
                         break
                 original_count += len(feasible)
-                feasible.sort(key=lambda h: (incremental_server_power(substrate, h, request.vnfs[index].cpu)
-                                             + (host_cost(index, h) if host_cost else 0),
-                                             distance[h], h))
+                if segment_cost is not None:
+                    before = request.ingress if index == 0 else seed.get(index - 1)
+                    after = (request.ingress if index == count - 1 and request.return_to_ingress
+                             else seed.get(index + 1))
+                    scale = settings['objective']['power_reference_w']
+
+                def rank(host):
+                    cost = incremental_server_power(substrate, host, request.vnfs[index].cpu)
+                    if host_cost is not None:
+                        cost += host_cost(index, host)
+                    if segment_cost is not None:
+                        if before is not None:
+                            cost += scale * segment_cost(index, before, host)
+                        if after is not None:
+                            cost += scale * segment_cost(index + 1, host, after)
+                    return cost, distance[host], host
+
+                feasible.sort(key=rank)
+                if settings['placement_encoding'] == 'binary_choices' and feasible:
+                    anchor = seed[index] if seed.get(index) in feasible else feasible[0]
+                    alternatives = [h for h in feasible if h != anchor]
+                    candidates[index] = [anchor]
+                    if settings['candidates_per_vnf'] == 2 and alternatives:
+                        candidates[index].append(alternatives[attempt % len(alternatives)])
+                    continue
                 # Different offsets avoid giving every VNF exactly the same three hosts.
                 best = feasible[:settings['candidates_per_vnf']]
                 if feasible:
@@ -199,7 +239,7 @@ def features(substrate, request, neighborhood, incumbent, settings, cpu_utilizat
         slack = max(0, (request.max_latency_ms - incumbent.latency_ms) / request.max_latency_ms)
     return {
         'has_incumbent': float(incumbent is not None),
-        'variables': total,
+        'variables': total - len(sets) if settings['placement_encoding'] == 'binary_choices' else total,
         'assignments': neighborhood.assignment_count,
         'candidate_overlap': 1 - len(union) / total,
         'cpu_utilization': substrate.snapshot()['cpu_utilization'] if cpu_utilization is None else cpu_utilization,

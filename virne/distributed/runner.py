@@ -4,6 +4,7 @@ import argparse
 import csv
 from datetime import datetime, timezone
 import hashlib
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import platform
@@ -15,7 +16,7 @@ import uuid
 import networkx as nx
 import yaml
 
-from virne.distributed.config import HYBRID_SOLVERS, load_config
+from virne.distributed.config import HYBRID_SOLVERS, PACE_SOLVERS, load_config
 from virne.distributed.control import execute_events
 from virne.distributed.model import Substrate, generate_requests
 from virne.distributed.solver import HeuristicSolver
@@ -35,13 +36,22 @@ def _csv(path, rows):
         writer.writerows(rows)
 
 
-def simulate(config):
+def simulate(config, *, packing_observer=None):
     substrate = Substrate(config)
     name = config['solver']['name']
-    guided = name in ('validation_guided', 'pace_sfc') or (name == 'ahq' and config['hybrid']['guided']['enabled'])
+    guided = name in ('validation_guided', *PACE_SOLVERS) or (name == 'ahq' and config['hybrid']['guided']['enabled'])
     if name == 'pace_sfc':
         from virne.distributed.hybrid.pace import PaceSolver
         solver = PaceSolver(config)
+    elif name == 'pace_segmented':
+        from virne.distributed.hybrid.segmented_pace import SegmentedPaceSolver
+        solver = SegmentedPaceSolver(config)
+    elif name == 'dsp_gm':
+        from virne.distributed.traffic_sensitive import DspGmSolver
+        solver = DspGmSolver(config)
+    elif name == 'amodcd':
+        from virne.distributed.amodcd import AmodcdSolver
+        solver = AmodcdSolver(config, substrate)
     elif guided:
         from virne.distributed.hybrid.guided import GuidedHybridSolver
         solver = GuidedHybridSolver(config)
@@ -50,11 +60,13 @@ def simulate(config):
         solver = HybridSolver(config)
     else:
         solver = HeuristicSolver(config)
-    requests = generate_requests(config)
+    burst_ids = set() if config['workload']['bursts']['enabled'] else None
+    demand_classes = {} if config['workload']['demand_mix']['mode'] != 'uniform' else None
+    requests = generate_requests(config, burst_ids=burst_ids, demand_classes=demand_classes)
     offered = [r.to_dict() for r in requests]
     workload_hash = hashlib.sha256(json.dumps(offered, sort_keys=True).encode()).hexdigest()
     wall_start = time.perf_counter()
-    execution = execute_events(config, substrate, solver, requests)
+    execution = execute_events(config, substrate, solver, requests, packing_observer=packing_observer)
     records, snapshots, allocations = (execution[k] for k in ('records', 'events', 'allocations'))
     counters, integrals = execution['counters'], execution['integrals']
     horizon, peak_active_servers = execution['horizon'], execution['peak_active_servers']
@@ -178,10 +190,15 @@ def simulate(config):
         'resources_released': not substrate.active and not substrate.reservations and all(v == 0 for resource in (
             substrate.cpu, substrate.memory, substrate.bandwidth, substrate.paused_cpu) for v in resource.values()),
     }
-    if name == 'pace_sfc':
+    if name in PACE_SOLVERS:
         from virne.distributed.hybrid.pace import PACE_COUNTERS
         summary.update({'pace_' + key: sum(d['pace_stats'].get(key, 0) for d in decisions if 'pace_stats' in d)
                         for key in PACE_COUNTERS})
+    if name == 'amodcd':
+        summary.update(solver.forecaster.stats)
+        summary.update(solver.stats)
+    if burst_ids is not None:
+        summary['traffic_regime_sha256'] = hashlib.sha256(json.dumps(sorted(burst_ids)).encode()).hexdigest()
     for backend in ('exact', 'sa', 'qaoa_sim'):
         calls = [c for c in backend_calls if c['backend'] == backend]
         summary.update({backend + '_calls': len(calls),
@@ -193,6 +210,13 @@ def simulate(config):
     summary['qaoa_sim_sampled_calls'] = sum(c['samples'] > 0 for c in simulated)
     summary['qaoa_sim_size_limit_calls'] = sum(c['status'] == 'size_limit' for c in simulated)
     summary['qaoa_statevector_evaluations'] = sum(c['metadata'].get('optimizer_evaluations', 0) for c in simulated)
+    summary['qaoa_probe_calls'] = sum(c.get('selection_reason') == 'scheduled_qaoa_probe' for c in simulated)
+    summary['qaoa_sa_fallback_calls'] = sum(c.get('selection_reason') == 'backend_fallback' and c['backend'] == 'sa'
+                                            for c in backend_calls if name == 'pace_sfc')
+    committed_qaoa = [d for d in decisions if d.get('proposal_backend') == 'qaoa_sim'
+                      and d['admitted'] and not d['fallback_used']]
+    summary['qaoa_committed_improvements'] = sum(d['improved'] for d in committed_qaoa)
+    summary['qaoa_committed_rescues'] = sum(d['rescued'] for d in committed_qaoa)
     per_dc = []
     for dc in config['topology']['data_centers']:
         dc_id = dc['id']
@@ -213,7 +237,8 @@ def simulate(config):
                        'mean_cpu_utilization': cpu_seconds / horizon / sum(substrate.graph.nodes[h]['cpu'] for h in hosts),
                        'mean_memory_utilization': memory_seconds / horizon / sum(substrate.graph.nodes[h]['memory_gb'] for h in hosts)})
     return {'summary': summary, 'records': records, 'events': snapshots, 'allocations': allocations,
-            'workload': offered, 'per_dc': per_dc, 'substrate': substrate,
+            'workload': offered, 'burst_ids': burst_ids, 'demand_classes': demand_classes,
+            'per_dc': per_dc, 'substrate': substrate,
             'backend_calls': execution['backend_calls'], 'decisions': execution['decisions'],
             'migrations': migrations, 'migration_decisions': migration_decisions,
             'migration_profiles': execution['migration_profiles'], 'outages': execution['outages'],
@@ -300,18 +325,30 @@ def main(argv=None):
     parser.add_argument('--config', required=True, type=Path, help='Baseline, scenario or distributed evaluation YAML')
     parser.add_argument('--validate-only', action='store_true', help='Validate configuration and topology without running')
     parser.add_argument('--resume', type=Path, metavar='CAMPAIGN', help='Continue the same evaluation directory')
+    parser.add_argument('--replay', type=Path, metavar='CAMPAIGN', help='Benchmark the captured packing cases again')
     args = parser.parse_args(argv)
     try:
         with args.config.open(encoding='utf-8') as stream:
             document = yaml.safe_load(stream)
-        if isinstance(document, dict) and document.get('simulation') in ('distributed_evaluation', 'distributed_scenario'):
+        if isinstance(document, dict) and document.get('simulation') == 'distributed_packing_benchmark':
+            if args.resume is not None:
+                raise ValueError('Use --replay to reuse a packing benchmark campaign')
+            from virne.distributed.hybrid.packing_benchmark import run_packing_benchmark
+            return run_packing_benchmark(args.config, replay=args.replay, validate_only=args.validate_only)
+        if args.replay is not None:
+            raise ValueError('--replay requires a distributed packing benchmark YAML')
+        if isinstance(document, dict) and document.get('simulation') in (
+                'distributed_evaluation', 'distributed_scenario', 'distributed_suite'):
             from virne.distributed.evaluation import evaluate
-            return evaluate(args.config, resume=args.resume, validate_only=args.validate_only)
+            return evaluate(args.config, resume=args.resume, validate_only=args.validate_only,
+                            report=document['simulation'] != 'distributed_scenario')
         if args.resume is not None:
             raise ValueError('--resume requires a scenario or distributed evaluation YAML')
         config = load_config(args.config)
         if args.validate_only:
             substrate = Substrate(config)
+            if config['solver']['name'] == 'amodcd' and find_spec('torch') is None:
+                raise ValueError('A-MODCD requires PyTorch for CPU forecasting')
             if config['solver']['name'] in HYBRID_SOLVERS and config['hybrid']['policy']['name'] == 'learned':
                 from virne.distributed.hybrid.policy import SelectionPolicy
                 SelectionPolicy(config['hybrid'])

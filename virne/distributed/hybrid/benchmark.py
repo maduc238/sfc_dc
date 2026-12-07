@@ -14,8 +14,11 @@ import signal
 from statistics import mean
 import yaml
 
-from virne.distributed.config import load_config
+from virne.distributed.config import load_config, migration_environment
 from virne.distributed.hybrid.pace import PACE_COUNTERS
+from virne.distributed.operations import (DEMAND_COUNTS, DEMAND_RATIOS, DEMAND_VOLUMES, DSP_METRICS, FRAGMENTATION_METRICS,
+                                          LFO_METRICS, QAOA_COUNTERS,
+                                          QAOA_SAMPLE_METRICS, REGIONAL_COUNTS, REGIONAL_RATIOS)
 from virne.distributed.runner import run, source_fingerprint
 
 
@@ -40,7 +43,8 @@ METRICS += ('window_acceptance_ratio', 'window_accepted_requests', 'window_offer
             'window_mean_placement_time_ms', 'window_p95_admission_delay_ms',
             'window_migrations_completed', 'window_migrations_aborted',
             'window_migration_downtime_s', 'window_migration_data_mbit_hops',
-            'window_migration_normalized_cost', 'window_migration_planning_wall_ms')
+            'window_migration_normalized_cost', 'window_migration_planning_wall_ms',
+            'window_migration_predicted_compatible_host_gain')
 METRICS += ('validation_attempts', 'validation_truncated_calls') + tuple(
     'phase_' + phase + '_wall_time_ms' for phase in ('incumbent', 'candidate', 'qubo', 'sampling', 'validation', 'other'))
 METRICS += ('guided_utility_stops', 'guided_validation_batches', 'guided_feedback_updates',
@@ -51,12 +55,21 @@ METRICS += ('window_mean_solver_ms_per_started_request', 'window_started_decisio
             'window_queue_expirations', 'window_rejected_deadline', 'window_rejected_stale')
 METRICS += ('rejected_compute', 'rejected_bandwidth', 'rejected_latency', 'rejected_budget',
             'window_rejected_compute', 'window_rejected_bandwidth', 'window_rejected_latency',
-            'window_rejected_budget', 'window_mean_peak_fabric_link_utilization', 'window_migration_route_changes',
+            'window_rejected_budget', 'window_mean_peak_fabric_link_utilization',
+            'window_mean_peak_rack_uplink_utilization', 'window_migration_route_changes',
             'window_mean_busy_workers', 'window_mean_queued_requests', 'classical_backend_calls',
             'exact_calls', 'sa_calls', 'qaoa_sim_sampled_calls', 'qaoa_sim_size_limit_calls',
             'qaoa_statevector_evaluations') + tuple(
     backend + suffix for backend in ('exact', 'sa', 'qaoa_sim')
     for suffix in ('_completed_calls', '_validated_samples', '_routing_feasible_samples', '_wall_time_ms'))
+
+METRICS += tuple(key for key in QAOA_COUNTERS if key not in METRICS)
+METRICS += tuple('window_' + key for key in (*REGIONAL_COUNTS, *REGIONAL_RATIOS, *QAOA_SAMPLE_METRICS))
+METRICS += tuple('window_' + key for key in (*DEMAND_COUNTS, *DEMAND_RATIOS, *DEMAND_VOLUMES, 'same_class_pair_ratio'))
+METRICS += tuple('window_' + key for key in (*FRAGMENTATION_METRICS, *DSP_METRICS, *LFO_METRICS))
+METRICS += ('amodcd_training_windows', 'amodcd_validation_windows', 'amodcd_training_ms',
+            'amodcd_validation_length_accuracy', 'amodcd_validation_demand_mae',
+            'amodcd_projected_candidates', 'amodcd_forecast_tradeoff_steps')
 
 PAIRED_METRICS = ('window_acceptance_ratio', 'window_energy_kwh',
                   'window_energy_kwh_per_served_vnf_hour', 'window_mean_service_latency_ms',
@@ -149,7 +162,7 @@ def paired_intervals(rows):
     groups, references = {}, set()
     for row in rows:
         groups.setdefault(row['experiment'], {})[row['seed']] = row
-        if row.get('solver') in ('hre', 'first_fit_decreasing'):
+        if row.get('solver') in ('best_fit', 'first_fit_decreasing'):
             references.add(row['experiment'])
     result = []
     for reference in sorted(references):
@@ -186,7 +199,7 @@ def run_benchmark(paths, seeds, output, resume=False, allow_topology_differences
     for c in configs[1:]:
         if c['workload'] != configs[0]['workload'] or c['control_plane'] != configs[0]['control_plane']:
             raise ValueError('Matched benchmark requires identical workload and control_plane settings')
-        if c['migration'] != configs[0]['migration']:
+        if migration_environment(c) != migration_environment(configs[0]):
             raise ValueError('Matched benchmark requires identical migration settings and costs')
         if c['measurement'] != configs[0]['measurement'] or c['power'] != configs[0]['power']:
             raise ValueError('Matched benchmark requires identical measurement windows and power settings')

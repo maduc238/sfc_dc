@@ -19,7 +19,7 @@ Mục tiêu xử lý một request: tìm nghiệm khả thi trong deadline, sau 
 
 ## Luồng xử lý
 
-1. Nắm bắt trạng thái residual tài nguyên và chạy HRE/Best-Fit với ngân sách nhỏ, giữ incumbent khả thi nếu có. Chưa commit.
+1. Nắm bắt trạng thái residual tài nguyên và chạy Best-Fit với ngân sách nhỏ, giữ incumbent khả thi nếu có. Chưa commit.
 2. Xếp hạng DC theo proximity, tài nguyên phù hợp và khả năng tiếp nhận ingress. Thử tối đa 2 DC ứng viên ban đầu, không khóa cứng vào duy nhất DC gần nhất.
 3. Chọn tập VNF cần sửa U: VNF chưa đặt được, hai đầu đoạn route thất bại hoặc VNF liên quan đến server mới cần bật. Ưu tiên một đoạn liên tiếp của chain.
 4. Cố định quyết định ngoài U. Tạo candidate server cho mỗi VNF trong U bằng CPU/RAM residual, ingress/neighbor reachability, locality và incremental power. Bao gồm host của incumbent nếu có để không loại bỏ phương án đã khả thi.
@@ -115,7 +115,7 @@ T_end_to_end = queue + preprocessing + formulation + backend_execution + decode/
 
 ## Thí nghiệm cần có
 
-1. HRE, FFD, Best-Fit hiện tại, không candidate reduction.
+1. FFD và Best-Fit, không candidate reduction.
 2. Cùng decomposition + exact/SA classical, cùng validator.
 3. Static hybrid: luôn thử QAOA simulator khi instance vừa ngân sách, cùng sampler.
 4. Adaptive hybrid: lựa chọn backend theo tình trạng.

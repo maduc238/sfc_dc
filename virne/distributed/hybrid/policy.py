@@ -21,6 +21,7 @@ def vector(features):
 class SelectionPolicy:
     def __init__(self, settings):
         self.settings = settings
+        self.probe_eligible = 0
         self.model = None
         if settings['policy']['name'] == 'learned':
             self.model = json.loads(Path(settings['policy']['model_path']).read_text(encoding='utf-8'))
@@ -54,6 +55,14 @@ class SelectionPolicy:
         if (features['assignments'] <= exact_limit
                 and features['assignments'] * p['exact_ms_per_assignment'] < remaining_ms):
             return 'exact', 'small_enumerable_neighborhood'
+        if p['name'] == 'qaoa_probe':
+            if (features['assignments'] > exact_limit and pool.available('qaoa_sim', features['variables'])
+                    and remaining_ms >= p['quantum_expected_ms'] + p['minimum_remaining_ms']):
+                self.probe_eligible += 1
+                if self.probe_eligible % p['probe_interval'] == 0:
+                    return 'qaoa_sim', 'scheduled_qaoa_probe'
+                return 'sa', 'eligible_probe_control'
+            return 'sa', 'classical_search_within_budget'
         quantum = p['quantum_backend']
         if (pool.available(quantum, features['variables'])
                 and p['quantum_expected_gain'] > p['quantum_minimum_gain']

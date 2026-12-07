@@ -1,6 +1,7 @@
 """Physical topology, immutable SFC demands and transactional resource accounting."""
 
-from dataclasses import asdict, dataclass, field
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field, replace
 from copy import copy
 from itertools import pairwise
 from math import ceil
@@ -10,6 +11,7 @@ import networkx as nx
 
 
 EPSILON = 1e-8
+DEMAND_CLASSES = ('cpu_heavy', 'memory_heavy', 'network_heavy')
 
 
 @dataclass(frozen=True)
@@ -34,16 +36,110 @@ class Request:
         return asdict(self)
 
 
-def generate_requests(config):
+def _regional_arrivals(work, seed, duration):
+    """Invert the Poisson intensity across hour and Markov-state boundaries."""
+    settings = work['bursts']
+    arrivals = random.Random(f'{seed}:arrivals')
+    switches = random.Random(f'{seed}:regimes')
+    locations = random.Random(f'{seed}:hotspots')
+    calm = 60 * settings['mean_calm_minutes']
+    surge = 60 * settings['mean_burst_minutes']
+    burst_share = surge / (calm + surge)
+    ratio = settings['rate_ratio']
+    # Stationary start and unit-mean multiplier preserve the configured offered load in expectation.
+    calm_rate = work['arrival_rate_per_hour'] / (3600 * (1 + burst_share * (ratio - 1)))
+    burst = switches.random() < burst_share
+    switch_at = switches.expovariate(1 / (surge if burst else calm))
+    hotspot = locations.choice(work['ingress_nodes']) if burst else None
+    daily = work['hourly_multipliers'] or [1.0] * 24
+    now = 0.0
+    hazard = arrivals.expovariate(1.0)
+    while duration is None or now < duration:
+        hour = int(now // 3600)
+        boundary = min(switch_at, (hour + 1) * 3600)
+        if duration is not None:
+            boundary = min(boundary, duration)
+        rate = calm_rate * daily[hour % 24] * (ratio if burst else 1)
+        available = rate * (boundary - now)
+        if hazard < available:
+            now += hazard / rate
+            yield now, hotspot
+            hazard = arrivals.expovariate(1.0)
+            continue
+        hazard -= available
+        now = boundary
+        if now == switch_at:
+            burst = not burst
+            switch_at = now + switches.expovariate(1 / (surge if burst else calm))
+            hotspot = locations.choice(work['ingress_nodes']) if burst else None
+
+
+def demand_factors(work):
+    """Each resource is heavy in one of three equiprobable classes and light in two."""
+    mix = work['demand_mix']
+    heavy = 1.0 if mix['mode'] == 'uniform' else mix['heavy_factor']
+    return (3.0 - heavy) / 2, heavy
+
+
+def _mix_demands(requests, config):
+    work = config['workload']
+    mix = work['demand_mix']
+    seed = config['experiment']['seed']
+    phases = random.Random(f'{seed}:demand-phases')
+    marks = random.Random(f'{seed}:demand-classes')
+    switch_rate = 1 / (60 * mix['mean_phase_minutes'])
+    dominant = phases.randrange(3)
+    switch_at = phases.expovariate(switch_rate)
+    light, heavy = demand_factors(work)
+    labels = []
+    for i, request in enumerate(requests):
+        while request.arrival >= switch_at:
+            dominant = (dominant + phases.randint(1, 2)) % 3
+            switch_at += phases.expovariate(switch_rate)
+        kind = dominant if marks.random() < mix['dominant_probability'] else (dominant + marks.randint(1, 2)) % 3
+        cpu, memory, bandwidth = (heavy if d == kind else light for d in range(3))
+        requests[i] = replace(request, vnfs=tuple(VNF(v.cpu * cpu, v.memory_gb * memory) for v in request.vnfs),
+                              bandwidths=tuple(b * bandwidth for b in request.bandwidths))
+        labels.append(DEMAND_CLASSES[kind])
+
+    if mix['mode'] == 'shuffled' and requests:
+        order = random.Random(f'{seed}:demand-order')
+        warmup = config['measurement']['warmup_hours'] * 3600
+        end = work['duration_hours'] * 3600 if work['duration_hours'] is not None else requests[-1].arrival
+        groups = defaultdict(list)
+        for i, request in enumerate(requests):
+            # Keep the length at each slot so the per-VNF migration profiles also match by ID.
+            groups[int(request.arrival // 3600), warmup <= request.arrival < end, len(request.vnfs)].append(i)
+        for slots in groups.values():
+            bundles = [(requests[i], labels[i]) for i in slots]
+            order.shuffle(bundles)
+            for i, (bundle, label) in zip(slots, bundles):
+                slot = requests[i]
+                requests[i] = replace(bundle, id=slot.id, arrival=slot.arrival, ingress=slot.ingress)
+                labels[i] = label
+    return labels
+
+
+def generate_requests(config, *, burst_ids=None, demand_classes=None):
     """A separate RNG stream ensures solvers and topologies see identical offered traffic."""
     rng = random.Random(config['experiment']['seed'])
     w = config['workload']
     now = 0.0
     requests = []
     duration = w['duration_hours'] * 3600 if w['duration_hours'] is not None else None
+    regional = None
+    if w['bursts']['enabled']:
+        regional = _regional_arrivals(w, config['experiment']['seed'], duration)
+        redirect = random.Random(f"{config['experiment']['seed']}:ingress-marks")
     i = 0
     while duration is not None or i < w['num_requests']:
-        if not w['hourly_multipliers']:
+        hotspot = None
+        if regional is not None:
+            event = next(regional, None)
+            if event is None:
+                break
+            now, hotspot = event
+        elif not w['hourly_multipliers']:
             now += rng.expovariate(w['arrival_rate_per_hour'] / 3600.0)
         else:
             # Invert integrated intensity of a piecewise-constant daily Poisson process.
@@ -63,7 +159,13 @@ def generate_requests(config):
         if duration is not None and now >= duration:
             break
         lifetime = rng.expovariate(1.0 / (w['mean_lifetime_hours'] * 3600.0))
-        ingress = f"wan/{rng.choice(w['ingress_nodes'])}"
+        ingress_node = rng.choice(w['ingress_nodes'])
+        if hotspot is not None:
+            if burst_ids is not None:
+                burst_ids.add(i)
+            if redirect.random() < w['bursts']['hotspot_probability']:
+                ingress_node = hotspot
+        ingress = f'wan/{ingress_node}'
         count = rng.randint(*w['vnfs_per_request'])
         vnfs = tuple(VNF(rng.uniform(*w['cpu']), rng.uniform(*w['memory_gb'])) for _ in range(count))
         bandwidths = tuple(rng.uniform(*w['bandwidth_mbps']) for _ in range(
@@ -72,6 +174,10 @@ def generate_requests(config):
         requests.append(Request(i, now, lifetime, ingress, vnfs, bandwidths, latency,
                                 w['processing_delay_ms'], w['return_to_ingress']))
         i += 1
+    if w['demand_mix']['mode'] != 'uniform':
+        labels = _mix_demands(requests, config)
+        if demand_classes is not None:
+            demand_classes.update(enumerate(labels))
     return requests
 
 
@@ -89,9 +195,10 @@ def build_topology(config):
         graph.add_node(name, kind='switch', dc=dc, tier=tier, **attrs)
         return name
 
-    def link(u, v, kind='fabric'):
+    def link(u, v, kind='fabric', *, capacity_mbps=None):
         settings = wan if kind == 'wan' else fabric
-        graph.add_edge(u, v, kind=kind, capacity_mbps=settings['bandwidth_mbps'],
+        graph.add_edge(u, v, kind=kind,
+                       capacity_mbps=settings['bandwidth_mbps'] if capacity_mbps is None else capacity_mbps,
                        latency_ms=settings['latency_ms'])
 
     for i in range(wan['num_nodes']):
@@ -112,7 +219,7 @@ def build_topology(config):
             host = f'{root}/server/{index}'
             graph.add_node(host, kind='server', dc=name, rack=leaf, pod=pod,
                            cpu=cpu, memory_gb=memory)
-            link(host, leaf)
+            link(host, leaf, capacity_mbps=fabric.get('server_link_mbps'))
 
         if fabric['type'] == 'leaf_spine':
             spines = [switch(f'{root}/spine/{i}', name, 'spine') for i in range(fabric['num_spines'])]
@@ -122,7 +229,7 @@ def build_topology(config):
             for rack in range(ceil(dc['num_servers'] / per_rack)):
                 leaf = switch(f'{root}/leaf/{rack}', name, 'leaf')
                 for spine in spines:
-                    link(leaf, spine)
+                    link(leaf, spine, capacity_mbps=fabric.get('rack_uplink_mbps'))
                 for index in range(rack * per_rack, min((rack + 1) * per_rack, dc['num_servers'])):
                     server(index, leaf, f'{root}/fabric')
         else:
@@ -185,6 +292,8 @@ class Substrate:
         self.bandwidth = dict.fromkeys((edge_key(*e) for e in self.graph.edges), 0.0)
         self.fabric_links = [(edge_key(u, v), attrs) for u, v, attrs in self.graph.edges(data=True)
                              if attrs['kind'] in ('fabric', 'access')]
+        self.rack_uplinks = [(edge, attrs) for edge, attrs in self.fabric_links
+                             if {self.graph.nodes[n].get('tier') for n in edge} == {'leaf', 'spine'}]
         self.active = {}
         self.reservations = {}
         self.paused_cpu = dict.fromkeys(self.servers, 0.0)
@@ -282,14 +391,20 @@ class Substrate:
         return any(self.bandwidth[edge_key(node, other)] + extra.get(edge_key(node, other), 0)
                    > EPSILON for other in self.graph.neighbors(node))
 
+    def server_power_w(self, host, standby_cpu=None):
+        p = self.power_config
+        if self.cpu[host] <= EPSILON and self.memory[host] <= EPSILON:
+            return p['server_off_w']
+        if standby_cpu is None:
+            standby_cpu = sum(r['standby_cpu'].get(host, 0) for r in self.reservations.values())
+        used = max(0.0, self.cpu[host] - standby_cpu - self.paused_cpu[host])
+        return p['server_idle_w'] + (p['server_peak_w'] - p['server_idle_w']) * used / self.graph.nodes[host]['cpu']
+
     def snapshot(self):
         p = self.power_config
         standby = {h: sum(r['standby_cpu'].get(h, 0) for r in self.reservations.values())
                    for h in self.servers}
-        server_w = sum(p['server_idle_w'] + (p['server_peak_w'] - p['server_idle_w'])
-                       * max(0.0, self.cpu[n] - standby[n] - self.paused_cpu[n]) / self.graph.nodes[n]['cpu']
-                       if self.cpu[n] > EPSILON or self.memory[n] > EPSILON
-                       else p['server_off_w'] for n in self.servers)
+        server_w = sum(self.server_power_w(h, standby[h]) for h in self.servers)
         switch_w = 0.0
         active_switches = 0
         for node, attrs in self.graph.nodes(data=True):
@@ -304,6 +419,11 @@ class Substrate:
         wan_edges = [e for e in self.bandwidth if self.graph.edges[e]['kind'] == 'wan']
         wan_capacity = sum(self.graph.edges[e]['capacity_mbps'] or 0 for e in wan_edges)
         finite_wan = bool(wan_edges) and all(self.graph.edges[e]['capacity_mbps'] is not None for e in wan_edges)
+
+        def peak_utilization(links):
+            return max((self.bandwidth[e] / attrs['capacity_mbps'] for e, attrs in links
+                        if attrs['capacity_mbps'] is not None), default=None)
+
         return {
             'active_requests': len(self.active),
             'active_servers': sum(self.cpu[h] > EPSILON or self.memory[h] > EPSILON for h in self.servers),
@@ -312,9 +432,8 @@ class Substrate:
             'memory_utilization': sum(self.memory.values()) / mem_capacity,
             'wan_bandwidth_mbps_hops': sum(self.bandwidth[e] for e in wan_edges),
             'wan_utilization': sum(self.bandwidth[e] for e in wan_edges) / wan_capacity if finite_wan else None,
-            'peak_fabric_link_utilization': max(
-                (self.bandwidth[e] / attrs['capacity_mbps'] for e, attrs in self.fabric_links
-                 if attrs['capacity_mbps'] is not None), default=None),
+            'peak_fabric_link_utilization': peak_utilization(self.fabric_links),
+            'peak_rack_uplink_utilization': peak_utilization(self.rack_uplinks),
             'server_power_w': server_w, 'network_power_w': switch_w, 'power_w': server_w + switch_w,
             'active_migrations': len(self.reservations),
             'migration_reserved_cpu': sum(standby.values()),

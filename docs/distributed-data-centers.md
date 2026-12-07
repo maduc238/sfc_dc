@@ -2,7 +2,7 @@
 
 Chạy mã nguồn trực tiếp từ repository bằng `main.py --config <file.yaml>`. Mô-đun `virne.distributed` bổ sung bài toán DC phân cấp vào repository Virne; nó có vòng lặp sự kiện và solver riêng vì mô hình VNE cũ không phân biệt router, switch và server.
 
-Bộ đánh giá PACE-SFC chạy từ `bash run.sh --config configs/experiments/distributed_study.yaml`. Sáu kịch bản dùng cùng kiến trúc 8 DC và 512 server. [Kịch bản, thuật toán và cách tổng hợp kết quả](pace-sfc.md).
+Bộ đánh giá PACE-SFC chạy từ `bash run.sh --config configs/experiments/distributed_study.yaml`. Hai kịch bản so sánh placement và migration trên cùng kiến trúc 8 DC và 512 server. [Kịch bản, thuật toán và cách tổng hợp kết quả](pace-sfc.md).
 
 AHQ-SFC và bộ cấu hình hybrid được mô tả trong [hướng dẫn AHQ-SFC](ahq-sfc-running.md). Mọi cấu hình baseline và hybrid đều có controller delay và migration với cùng tham số hệ thống.
 
@@ -14,14 +14,14 @@ Python 3.12 trở lên. Trong thư mục repository, trên lệnh:
 
 ```bash
 python -m pip install -r requirements-simulation.txt
-python main.py --config configs/baselines/distributed_hre.yaml
+python main.py --config configs/baselines/distributed_best_fit.yaml
 ```
 
 Nếu Python đang dùng đã có NetworkX và PyYAML, chỉ cần:
 
 ```bash
-python main.py --config configs/baselines/distributed_hre.yaml
-python main.py --config configs/baselines/distributed_hre.yaml --validate-only
+python main.py --config configs/baselines/distributed_best_fit.yaml
+python main.py --config configs/baselines/distributed_best_fit.yaml --validate-only
 python main.py --help
 ```
 
@@ -34,15 +34,12 @@ Mỗi file trong `configs/baselines/` là một cấu hình độc lập, có đ
 | File YAML | Placement | Phạm vi |
 | --- | --- | --- |
 | `centralized_ffd.yaml` | First-Fit Decreasing | 1 DC, 64 server |
-| `centralized_hre.yaml` | HRE-inspired | 1 DC, 64 server |
 | `distributed_random.yaml` | Random với seed cố định | 4 DC × 16 server, mỗi SFC trong một DC |
 | `distributed_ffd.yaml` | First-Fit Decreasing | 4 DC × 16 server, mỗi SFC trong một DC |
 | `distributed_best_fit.yaml` | Best-Fit | 4 DC × 16 server, mỗi SFC trong một DC |
-| `distributed_hre.yaml` | HRE-inspired | 4 DC × 16 server, mỗi SFC trong một DC |
-| `distributed_cross_dc.yaml` | HRE-inspired, thêm tập server toàn mạng | Cho phép các VNF của một SFC ở nhiều DC |
-| `distributed_hre_fat_tree.yaml` | HRE-inspired | 4 DC, mỗi DC là fat-tree k=4, 16 server |
+| `distributed_cross_dc.yaml` | Best-Fit với tập server toàn mạng dự phòng | Cho phép các VNF của một SFC ở nhiều DC |
 
-Tất cả cấu hình trong `configs/baselines` có cùng 64 server, tổng 512 CPU core và 4096 GB RAM, cùng WAN, seed, workload, controller và tham số migration. Dùng `centralized_hre` với `distributed_hre` để so sánh vị trí DC; dùng bốn cấu hình distributed Random/FFD/Best-Fit/HRE để so sánh thuật toán. Cấu hình fat-tree thay đổi fabric nên được phân tích riêng ảnh hưởng của topology.
+Các preset độc lập có 64 server, tổng 512 core CPU và 4.096 GB RAM. Ba baseline Random, FFD và Best-Fit dùng cùng kiến trúc distributed. Bộ PACE-SFC Rebalance dùng 512 server và chạy từ YAML của bộ thí nghiệm. [Cấu hình và cách đọc kết quả](pace-sfc.md#pace-sfc-rebalance).
 
 ## Mô hình vật lý và workload
 
@@ -78,15 +75,13 @@ WAN router / ingress
 
 **Best-Fit:** cùng thứ tự VNF và DC với FFD, nhưng chọn server có tổng CPU và RAM còn dư chuẩn hóa nhỏ nhất sau placement. Không có bước tối ưu năng lượng.
 
-**HRE-inspired:** thử thứ tự FFD rồi n−1 thứ tự dạng pyramid: chuyển VNF có block size lớn nhất qua từng vị trí, phần bên trái tăng dần và bên phải giảm dần. Trong mỗi thứ tự, thử nhóm server cùng rack, cùng pod, toàn DC; leaf–spine không có pod riêng nên nhóm middle trùng toàn DC và được loại trùng. Server đang hoạt động được ưu tiên. Các placement ứng viên được xếp theo số server mới cần bật, giữ ưu tiên gần ingress khi bằng nhau. Với `cross_dc`, thêm một nhóm chứa tất cả server; nhóm này cũng tham gia xếp hạng năng lượng nên có thể được chọn dù vẫn còn một placement trong một DC.
-
-Mọi baseline route các đoạn có bandwidth lớn trước trên đồ thị đã lọc theo dung lượng còn lại, bao gồm lượng dự trữ của các đoạn trước trong cùng yêu cầu. Random/FFD/Best-Fit dùng đường có độ trễ nhỏ nhất; HRE xét tối đa `k_paths` đường ngắn theo số hop rồi chọn ít công suất switch tăng thêm nhất khi bằng số hop. Server không được dùng làm node trung chuyển. Thứ tự **thử đặt** VNF không thay đổi thứ tự xử lý hoặc các cạnh của chuỗi gốc.
+Random, FFD và Best-Fit tìm đường có độ trễ thấp nhất cho từng đoạn, ưu tiên đoạn cần băng thông cao. Mỗi lượt tìm đường trừ lượng băng thông đã dự trữ cho các đoạn trước. Chỉ switch và router làm node trung chuyển. Thứ tự xử lý các VNF theo chuỗi gốc.
 
 Placement và routing đều là tentative đến khi toàn bộ CPU, RAM, bandwidth và SLO hợp lệ. Khi thất bại, tài nguyên đang chạy không đổi; khi SFC hết hạn, mọi resource đã đặt được giải phóng. Các heuristic không tìm tất cả mapping/path: rejection chỉ có nghĩa thuật toán không tìm được nghiệm trong tập ứng viên.
 
 ## Migration trong vòng đời SFC
 
-Migration bật mặc định trong `configs/baselines` và `configs/hybrid`. Cùng một heuristic classical định kỳ xét VNF trên server ít tải, thử chuyển sang server đang hoạt động và giữ phương án có lợi ích lớn nhất trong giới hạn candidate/budget. Mỗi lần chỉ chuyển một VNF, toàn hệ thống chỉ có một migration đang chạy. VNF đích luôn thuộc DC của VNF nguồn, kể cả khi SFC của baseline `cross_dc` trải qua nhiều DC.
+Migration bật mặc định trong `configs/baselines` và `configs/hybrid`. Planner định kỳ thử chuyển VNF đến server đang hoạt động và giữ phương án có lợi ích lớn nhất trong giới hạn ứng viên và thời gian. Mỗi lần chuyển một VNF, tối đa một migration đang chạy trong toàn hệ thống. Server đích thuộc cùng DC với server nguồn, kể cả khi SFC của cấu hình `cross_dc` trải qua nhiều DC.
 
 Mô hình pre-copy giới hạn số vòng dựa trên [SLAMIG](https://arxiv.org/html/2101.09716v1). Profile `state_mb` và `dirty_rate_mbps` được sinh bằng RNG riêng, độc lập với RAM quota và workload. Nguồn tiếp tục phục vụ trong lúc copy; đích giữ trước CPU/RAM. Copy traffic và phần bandwidth tăng thêm của route đích cùng chiếm capacity, nên arrival mới phải tôn trọng các reservation này. Bandwidth copy giữ cố định trong mỗi migration.
 
@@ -103,6 +98,8 @@ C_migration = transferred_Mbit * copy_path_hops / transfer_reference_mbit_hops
 ```
 
 E_keep và E_move dùng cùng cửa sổ dự báo cố định H, không đọc lifetime còn lại hoặc arrival tương lai. E_move gồm thời gian nguồn và đích cùng giữ tài nguyên. Route changes đếm thêm/xóa cạnh có hướng theo từng đoạn chain. Request mới chưa có vị trí cũ nên migration cost bằng 0 ở admission; khi tái bố trí, cost được tính vào lựa chọn giữ hay chuyển và được ghi vào kết quả.
+
+PACE-SFC Rebalance cộng thêm lợi ích từ số server có thể đáp ứng các nhóm CPU/RAM đã quan sát. Trước lúc giữ tài nguyên để copy, planner tính lại lợi ích trên trạng thái mới nhất. [Cách chấm điểm và các đối chứng](pace-sfc.md#pace-sfc-rebalance).
 
 | Tham số trong `migration` | Mặc định |
 | --- | --- |
